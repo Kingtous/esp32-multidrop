@@ -47,6 +47,20 @@ bool validId(const String &id) {
 }
 
 enum class GetResult { Ok, ConnectionFailed, ResponseFailed };
+constexpr uint16_t FileReadTimeoutMs = 12000;
+constexpr uint32_t ProgressReportIntervalMs = 4000;
+// Only the active MiShare transfer uses this TLS read buffer.
+uint8_t fileReadBuffer[4096];
+
+class HttpRequest {
+public:
+    explicit HttpRequest(HTTPClient &http) : http(http) {}
+    ~HttpRequest() { http.end(); }
+    void closeConnection() { http.setReuse(false); }
+
+private:
+    HTTPClient &http;
+};
 
 class PhoneApi {
 public:
@@ -62,50 +76,24 @@ public:
 
     GetResult get(const char *endpoint, Stream &sink, const String &id = "",
                   const uint64_t *expected = nullptr) {
-        WiFiClientSecure tls;
-        HTTPClient http;
-        if (!open(tls, http, endpoint, id)) {
-            return GetResult::ResponseFailed;
+        const auto result = getOnce(endpoint, sink, id, expected);
+        if (expected && result == GetResult::ConnectionFailed) {
+            // A stale keep-alive socket can close between fileinfo and file.
+            log.println("MiShare: reopening HTTPS connection before retrying file");
+            transferTls.stop();
+            delay(200);
+            return getOnce(endpoint, sink, id, expected);
         }
-        http.addHeader("Accept", "application/json");
-        const int status = http.GET();
-        logStatus("GET", endpoint, status, tls);
-        if (status == HTTPC_ERROR_CONNECTION_REFUSED) {
-            return GetResult::ConnectionFailed;
-        }
-        if (status != HTTP_CODE_OK) {
-            return GetResult::ResponseFailed;
-        }
-        if (expected) {
-            const int declared = http.getSize();
-            log.printf("MiShare: file Content-Length %d, metadata %llu bytes\r\n",
-                       declared, static_cast<unsigned long long>(*expected));
-            if (declared >= 0 && uint64_t(declared) != *expected) {
-                log.println("MiShare: phone reported conflicting file sizes");
-                return GetResult::ResponseFailed;
-            }
-        }
-        const int written = http.writeToStream(&sink);
-        if (written < 0) {
-            log.printf("MiShare: %s body failed (%d)\r\n", endpoint, written);
-        }
-        return written >= 0 ? GetResult::Ok : GetResult::ResponseFailed;
+        return result;
     }
 
     bool post(const char *endpoint, JsonDocument &data, Stream *response = nullptr) {
-        WiFiClientSecure tls;
-        HTTPClient http;
-        if (!open(tls, http, endpoint, "")) {
-            return false;
-        }
-        http.addHeader("Content-Type", "application/json");
-        String body;
-        serializeJson(data, body);
-        http.addHeader("Accept", "application/json");
-        const int status = http.POST(body);
-        logStatus("POST", endpoint, status, tls);
-        return status >= 200 && status < 300 &&
-               (!response || http.writeToStream(response) >= 0);
+        return postOn(transferTls, transferHttp, endpoint, data, response, true);
+    }
+
+    bool postProgress(JsonDocument &data) {
+        // The file response occupies the transfer connection while it is streaming.
+        return postOn(progressTls, progressHttp, "report", data, nullptr, true);
     }
 
     void nextTask(uint16_t receiver, uint32_t task) {
@@ -113,13 +101,110 @@ public:
     }
 
 private:
+    GetResult getOnce(const char *endpoint, Stream &sink, const String &id,
+                      const uint64_t *expected) {
+        auto &http = transferHttp;
+        auto &tls = transferTls;
+        if (!open(tls, http, endpoint, id, true)) {
+            return GetResult::ResponseFailed;
+        }
+        HttpRequest request(http);
+        http.addHeader("Accept", "application/json");
+        if (expected) {
+            const char *headers[] = {"Transfer-Encoding"};
+            http.collectHeaders(headers, 1);
+        }
+        const int status = http.GET();
+        logStatus("GET", endpoint, status, tls);
+        if (status != HTTP_CODE_OK) {
+            request.closeConnection();
+            return status == HTTPC_ERROR_CONNECTION_REFUSED ||
+                   status == HTTPC_ERROR_SEND_HEADER_FAILED ||
+                   status == HTTPC_ERROR_CONNECTION_LOST ||
+                   status == HTTPC_ERROR_NO_HTTP_SERVER
+                ? GetResult::ConnectionFailed : GetResult::ResponseFailed;
+        }
+        if (expected) {
+            const int declared = http.getSize();
+            log.printf("MiShare: file Content-Length %d, metadata %llu bytes\r\n",
+                       declared, static_cast<unsigned long long>(*expected));
+            if (declared >= 0 && uint64_t(declared) != *expected) {
+                log.println("MiShare: phone reported conflicting file sizes");
+                request.closeConnection();
+                return GetResult::ResponseFailed;
+            }
+            const String encoding = http.header("Transfer-Encoding");
+            if (declared >= 0 && (encoding.isEmpty() || encoding.equalsIgnoreCase("identity"))) {
+                const auto result = readFileBody(tls, sink, uint64_t(declared));
+                if (result != GetResult::Ok) {
+                    request.closeConnection();
+                }
+                return result;
+            }
+        }
+        const int written = http.writeToStream(&sink);
+        if (written < 0) {
+            log.printf("MiShare: %s body failed (%d)\r\n", endpoint, written);
+            request.closeConnection();
+            return GetResult::ResponseFailed;
+        }
+        return GetResult::Ok;
+    }
+
+    bool postOn(WiFiClientSecure &tls, HTTPClient &http, const char *endpoint,
+                JsonDocument &data, Stream *response, bool reuse) {
+        if (!open(tls, http, endpoint, "", reuse)) {
+            return false;
+        }
+        HttpRequest request(http);
+        http.addHeader("Content-Type", "application/json");
+        http.addHeader("Accept", "application/json");
+        String body;
+        serializeJson(data, body);
+        const int status = http.POST(body);
+        logStatus("POST", endpoint, status, tls);
+        if (status < 200 || status >= 300) {
+            request.closeConnection();
+            return false;
+        }
+        Metadata ignored;
+        if (http.writeToStream(response ? response : &ignored) < 0) {
+            request.closeConnection();
+            return false;
+        }
+        return true;
+    }
+
+    GetResult readFileBody(WiFiClientSecure &tls, Stream &sink, uint64_t remaining) {
+        uint32_t lastData = millis();
+        while (remaining) {
+            const size_t requested = std::min<uint64_t>(remaining, sizeof(fileReadBuffer));
+            const int bytes = tls.read(fileReadBuffer, requested);
+            if (bytes > 0) {
+                if (sink.write(fileReadBuffer, bytes) != size_t(bytes)) {
+                    return GetResult::ResponseFailed;
+                }
+                remaining -= bytes;
+                lastData = millis();
+            } else if (!tls.connected() || millis() - lastData >= FileReadTimeoutMs) {
+                log.printf("MiShare: TLS body ended early (%llu bytes still expected)\r\n",
+                           static_cast<unsigned long long>(remaining));
+                return GetResult::ResponseFailed;
+            } else {
+                delay(1);
+            }
+        }
+        return GetResult::Ok;
+    }
+
     bool open(WiFiClientSecure &tls, HTTPClient &http, const char *endpoint,
-              const String &id) {
+              const String &id, bool reuse) {
         // HyperOS serves a self-signed certificate on its temporary hotspot.
         tls.setInsecure();
         tls.setHandshakeTimeout(8);
         http.setConnectTimeout(5000);
-        http.setTimeout(12000);
+        http.setTimeout(FileReadTimeoutMs);
+        http.setReuse(reuse);
         return http.begin(tls, base + endpoint + query + (id.length() ? "&id=" + id : ""));
     }
 
@@ -137,6 +222,10 @@ private:
     Print &log;
     String base;
     String query;
+    WiFiClientSecure transferTls;
+    HTTPClient transferHttp;
+    WiFiClientSecure progressTls;
+    HTTPClient progressHttp;
 };
 
 // Only the active MiShare receiver owns this buffer and the microSD file system.
@@ -175,13 +264,15 @@ public:
         mbedtls_md5_update_ret(&md5, data, size);
         received += size;
         showReceiveProgress(received, expected);
-        if (millis() - lastReport >= 2000) {
+        if (millis() - lastReport >= ProgressReportIntervalMs) {
             // Each request refreshes the phone sender's ten-second idle timer.
             report["data"]["code"] = 4;
             report["data"]["cur"] = received;
             report["data"]["total"] = expected;
-            api.post("report", report);
-            lastReport = millis();
+            const uint32_t started = millis();
+            api.postProgress(report);
+            reportMs += millis() - started;
+            lastReport = started;
         }
         return size;
     }
@@ -191,12 +282,17 @@ public:
     void flush() override {}
 
     uint64_t receivedBytes() const { return received; }
+    uint32_t cardWriteMs() const { return (writeMicros + 500) / 1000; }
+    uint32_t progressReportMs() const { return reportMs; }
 
     bool finish(char (&hex)[33]) {
         if (failed || received != expected || !flushBuffer()) {
             return false;
         }
-        if (!file.sync()) {
+        const uint32_t started = micros();
+        const bool synced = file.sync();
+        writeMicros += micros() - started;
+        if (!synced) {
             log.printf("MiShare: microSD sync failed, SdFat error 0x%02x\r\n",
                        unsigned(file.getError()));
             return false;
@@ -214,7 +310,9 @@ private:
         if (!buffered) {
             return true;
         }
+        const uint32_t started = micros();
         const size_t written = file.write(downloadBuffer, buffered);
+        writeMicros += micros() - started;
         if (written != buffered) {
             log.printf("MiShare: microSD write failed at %llu bytes, wrote %u/%u, SdFat error 0x%02x\r\n",
                        static_cast<unsigned long long>(persisted), unsigned(written),
@@ -236,6 +334,8 @@ private:
     uint64_t persisted = 0;
     size_t buffered = 0;
     uint32_t lastReport;
+    uint64_t writeMicros = 0;
+    uint32_t reportMs = 0;
     bool failed = false;
     mbedtls_md5_context md5;
 };
@@ -290,6 +390,9 @@ bool saveFile(Print &log, PhoneApi &api, FsVolume &volume, JsonObjectConst info)
 
     report["data"]["code"] = 4;
     const uint32_t elapsed = std::max<uint32_t>(1, millis() - started);
+    log.printf("MiShare: file timing microSD %lu ms, progress HTTPS %lu ms\r\n",
+               static_cast<unsigned long>(download.cardWriteMs()),
+               static_cast<unsigned long>(download.progressReportMs()));
     report["data"]["cur"] = size;
     report["data"]["total"] = size;
     api.post("report", report);
