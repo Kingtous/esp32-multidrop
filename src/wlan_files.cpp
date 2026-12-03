@@ -1,0 +1,579 @@
+#include "wlan_files.h"
+#include "display.h"
+#include "storage_guard.h"
+#include "usb_network.h"
+
+#include <WebServer.h>
+#include <WiFi.h>
+#include <esp_system.h>
+#include <cstring>
+
+namespace {
+constexpr uint16_t Port = 80;
+constexpr char User[] = "tk";
+constexpr char ConfigPath[] = "/WLAN.txt";
+constexpr char TempPrefix[] = ".multidrop-upload-";
+WebServer server(Port);
+FsVolume *volume;
+Print *serialLog;
+String ssid;
+String password;
+char accessCode[9];
+char actionToken[17];
+bool listening;
+IPAddress lastAddress;
+uint8_t fileBuffer[4096];
+
+struct Upload {
+    FsFile file;
+    String destination;
+    String temporary;
+    String directory;
+    uint32_t started = 0;
+    size_t bytes = 0;
+    int error = 400;
+    bool complete = false;
+} upload;
+
+bool readLine(FsFile &file, String &line, size_t maxBytes) {
+    while (true) {
+        const int byte = file.read();
+        if (byte < 0) {
+            return !line.isEmpty();
+        }
+        if (byte == '\n') {
+            return true;
+        }
+        if (byte == '\r') {
+            return file.read() == '\n';
+        }
+        if (byte == 0 || line.length() >= maxBytes || !line.concat(char(byte))) {
+            return false;
+        }
+    }
+}
+
+bool safeName(const String &name) {
+    if (name.isEmpty() || name.length() > 255 || name.startsWith(" ") ||
+        name.endsWith(" ") || name.endsWith(".") ||
+        name.substring(0, sizeof(TempPrefix) - 1).equalsIgnoreCase(TempPrefix) ||
+        name.substring(0, sizeof(".multidrop-rx-") - 1).equalsIgnoreCase(".multidrop-rx-") || name.equalsIgnoreCase("WLAN.txt")) {
+        return false;
+    }
+    for (unsigned char c : name) {
+        if (c < 32 || c == 127 || strchr("/\\:*?\"<>|", c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool safePath(const String &path) {
+    if (!path.startsWith("/") || path.length() > 768) {
+        return false;
+    }
+    if (path == "/") {
+        return true;
+    }
+    if (path.endsWith("/")) {
+        return false;
+    }
+    for (unsigned start = 1; start < path.length();) {
+        int slash = path.indexOf('/', start);
+        if (slash < 0) {
+            slash = path.length();
+        }
+        if (!safeName(path.substring(start, slash))) {
+            return false;
+        }
+        start = slash + 1;
+    }
+    return true;
+}
+
+String childPath(const String &folder, const String &name) {
+    return folder == "/" ? "/" + name : folder + "/" + name;
+}
+
+String urlEncode(const String &value) {
+    constexpr char Hex[] = "0123456789ABCDEF";
+    String encoded;
+    encoded.reserve(value.length() * 3);
+    for (unsigned char c : value) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+            encoded += char(c);
+        } else {
+            encoded += '%';
+            encoded += Hex[c >> 4];
+            encoded += Hex[c & 15];
+        }
+    }
+    return encoded;
+}
+
+String htmlEscape(const String &value) {
+    String out;
+    for (char c : value) {
+        switch (c) {
+            case '&': out += F("&amp;"); break;
+            case '<': out += F("&lt;"); break;
+            case '>': out += F("&gt;"); break;
+            case '"': out += F("&quot;"); break;
+            case '\'': out += F("&#39;"); break;
+            default: out += c;
+        }
+    }
+    return out;
+}
+
+bool authenticated() {
+    if (server.authenticate(User, accessCode)) {
+        return true;
+    }
+    server.requestAuthentication(BASIC_AUTH, "MultiDrop");
+    return false;
+}
+
+bool allowChange() {
+    if (!authenticated()) {
+        return false;
+    }
+    if (server.arg("token") != actionToken) {
+        server.send(403, "text/plain", "Invalid action token");
+        return false;
+    }
+    return true;
+}
+
+void redirectTo(const String &folder) {
+    server.sendHeader("Location", "/?dir=" + urlEncode(folder));
+    server.send(303, "text/plain", "");
+}
+
+constexpr char PageStart[] PROGMEM = R"HTML(<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MultiDrop Files</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#101521;color:#eef4ff}
+body{max-width:56rem;margin:2rem auto;padding:0 1rem}h1{margin:.3rem 0 1rem}
+a{color:#91e5ff}strong{color:#ff8cb0}code{overflow-wrap:anywhere}
+section,table{border:1px solid #304258;border-radius:.6rem;background:#172230}
+section{padding:1rem;display:flex;flex-wrap:wrap;gap:1rem}table{margin-top:1rem;width:100%;border-spacing:0}
+th,td{text-align:left;padding:.65rem;border-bottom:1px solid #304258}td:first-child{overflow-wrap:anywhere}
+button,input{font:inherit}button{background:#294458;color:#eef4ff;border:0;border-radius:.3rem;padding:.35rem .65rem}
+form{margin:0}td form{display:inline}footer{margin-top:1rem;color:#adbac9}
+</style><header><strong>MultiDrop</strong><h1>TF card files</h1></header><main>)HTML";
+
+String actionUrl(const char *route, const char *parameter, const String &value) {
+    return String(route) + "?token=" + actionToken + "&amp;" + parameter + "=" + urlEncode(value);
+}
+
+void showDirectory() {
+    if (!authenticated()) {
+        return;
+    }
+    const String folder = server.hasArg("dir") ? server.arg("dir") : String("/");
+    if (!safePath(folder)) {
+        server.send(400, "text/plain", "Invalid folder");
+        return;
+    }
+    FsFile dir;
+    {
+        StorageGuard lock(storageMutex());
+        dir = volume->open(folder.c_str(), O_RDONLY);
+    }
+    if (!dir || !dir.isDir()) {
+        server.send(404, "text/plain", "Folder not found");
+        return;
+    }
+
+    server.sendHeader("Cache-Control", "no-store");
+    server.sendHeader("X-Content-Type-Options", "nosniff");
+    server.sendHeader("X-Frame-Options", "DENY");
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/html; charset=utf-8", "");
+    server.sendContent_P(PageStart);
+    const int slash = folder.lastIndexOf('/');
+    if (folder != "/") {
+        const String parent = slash > 0 ? folder.substring(0, slash) : String("/");
+        server.sendContent("<p><a href=\"/?dir=" + urlEncode(parent) + "\">Up one folder</a></p>");
+    }
+    server.sendContent("<p><code>" + htmlEscape(folder) + "</code></p><section>");
+    server.sendContent("<form method=post enctype=\"multipart/form-data\" action=\"" +
+                       actionUrl("/upload", "dir", folder) +
+                       "\"><input aria-label=\"Choose file\" type=file name=file required> "
+                       "<button>Upload</button></form>");
+    server.sendContent("<form method=post action=\"" + actionUrl("/mkdir", "dir", folder) +
+                       "\"><input aria-label=\"Folder name\" name=name required maxlength=80 "
+                       "placeholder=\"Folder name\"> <button>New folder</button></form></section>");
+    server.sendContent("<table><thead><tr><th>Name</th><th>Bytes</th><th>Action</th></tr></thead><tbody>");
+
+    char name[256];
+    while (server.client().connected()) {
+        bool directory;
+        uint64_t fileSize;
+        {
+            StorageGuard lock(storageMutex());
+            FsFile entry;
+            if (!entry.openNext(&dir, O_RDONLY)) {
+                break;
+            }
+            name[0] = 0;
+            entry.getName(name, sizeof(name));
+            directory = entry.isDir();
+            fileSize = entry.fileSize();
+            entry.close();
+        }
+        if (safeName(name)) {
+            const String path = childPath(folder, name);
+            char size[24];
+            snprintf(size, sizeof(size), "%llu", static_cast<unsigned long long>(fileSize));
+            String row = "<tr><td><a href=\"";
+            row += directory ? "/?dir=" : "/download?path=";
+            row += urlEncode(path) + "\">" + htmlEscape(name) + (directory ? "/" : "") +
+                   "</a></td><td>" + (directory ? "—" : size) + "</td><td>";
+            row += "<form method=post action=\"" + actionUrl("/delete", "path", path) +
+                   "\" onsubmit=\"return confirm('Delete this item?')\"><button>Delete</button></form>";
+            row += "</td></tr>";
+            server.sendContent(row);
+        }
+        delay(0);
+    }
+    {
+        StorageGuard lock(storageMutex());
+        dir.close();
+    }
+    server.sendContent("</tbody></table></main>");
+    server.sendContent("");
+}
+
+void logRate(const char *action, uint64_t size, uint32_t started) {
+    const uint32_t millisUsed = millis() - started;
+    const uint64_t rate = millisUsed ? size * 1000 / millisUsed / 1024 : 0;
+    serialLog->printf("WLAN: %s %llu bytes in %lu ms (%llu KiB/s)\r\n", action,
+                      static_cast<unsigned long long>(size),
+                      static_cast<unsigned long>(millisUsed),
+                      static_cast<unsigned long long>(rate));
+}
+
+void downloadFile() {
+    if (!authenticated()) {
+        return;
+    }
+    const String path = server.arg("path");
+    if (!safePath(path) || path == "/") {
+        server.send(400, "text/plain", "Invalid file");
+        return;
+    }
+    FsFile file;
+    bool found;
+    uint64_t size = 0;
+    {
+        StorageGuard lock(storageMutex());
+        file = volume->open(path.c_str(), O_RDONLY);
+        found = file && !file.isDir();
+        if (found) {
+            size = file.fileSize();
+        }
+        if (file && (!found || size > SIZE_MAX)) {
+            file.close();
+        }
+    }
+    if (!found) {
+        server.send(404, "text/plain", "File not found");
+        return;
+    }
+    if (size > SIZE_MAX) {
+        server.send(413, "text/plain", "File exceeds the HTTP size limit");
+        return;
+    }
+    server.sendHeader("Content-Disposition", "attachment; filename*=UTF-8''" +
+                      urlEncode(path.substring(path.lastIndexOf('/') + 1)));
+    server.sendHeader("Cache-Control", "no-store");
+    server.sendHeader("X-Content-Type-Options", "nosniff");
+    server.setContentLength(size_t(size));
+    server.send(200, "application/octet-stream", "");
+    auto client = server.client();
+    const uint32_t started = millis();
+    uint64_t total = 0;
+    while (total < size && client.connected()) {
+        int count;
+        {
+            StorageGuard lock(storageMutex());
+            count = file.read(fileBuffer, sizeof(fileBuffer));
+        }
+        if (count <= 0) {
+            break;
+        }
+        const size_t sent = client.write(fileBuffer, count);
+        total += sent;
+        if (sent != size_t(count)) {
+            break;
+        }
+        delay(0);
+    }
+    {
+        StorageGuard lock(storageMutex());
+        file.close();
+    }
+    if (total != size) {
+        client.stop();
+    }
+    logRate(total == size ? "downloaded" : "download interrupted", total, started);
+}
+
+void discardUpload() {
+    if (upload.file) {
+        upload.file.close();
+    }
+    if (!upload.temporary.isEmpty()) {
+        volume->remove(upload.temporary.c_str());
+        upload.temporary = "";
+    }
+}
+
+void uploadData() {
+    StorageGuard lock(storageMutex());
+    const HTTPUpload &part = server.upload();
+    switch (part.status) {
+        case UPLOAD_FILE_START: {
+            discardUpload();
+            upload.complete = false;
+            upload.error = 400;
+            if (!server.authenticate(User, accessCode) || server.arg("token") != actionToken) {
+                upload.error = 403;
+                return;
+            }
+            upload.directory = server.arg("dir");
+            upload.destination = childPath(upload.directory, part.filename);
+            if (!safePath(upload.directory) || !safeName(part.filename) ||
+                !safePath(upload.destination)) {
+                return;
+            }
+            FsFile parent = volume->open(upload.directory.c_str(), O_RDONLY);
+            if (!parent || !parent.isDir()) {
+                upload.error = 404;
+                return;
+            }
+            parent.close();
+            if (volume->exists(upload.destination.c_str())) {
+                upload.error = 409;
+                return;
+            }
+            char tempName[40];
+            snprintf(tempName, sizeof(tempName), "%s%08lx", TempPrefix,
+                     static_cast<unsigned long>(esp_random()));
+            const String temp = childPath(upload.directory, tempName);
+            upload.file = volume->open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL);
+            if (!upload.file) {
+                upload.error = 507;
+                return;
+            }
+            upload.temporary = temp;
+            upload.started = millis();
+            upload.error = 0;
+            return;
+        }
+        case UPLOAD_FILE_WRITE:
+            if (!upload.error && upload.file.write(part.buf, part.currentSize) != part.currentSize) {
+                upload.error = 507;
+                discardUpload();
+            }
+            return;
+        case UPLOAD_FILE_END:
+            if (!upload.error) {
+                upload.bytes = part.totalSize;
+                upload.complete = upload.file.fileSize() == upload.bytes && upload.file.sync();
+                if (!upload.file.close() || !upload.complete) {
+                    upload.error = 507;
+                    discardUpload();
+                }
+            }
+            return;
+        case UPLOAD_FILE_ABORTED:
+            upload.error = 400;
+            discardUpload();
+            return;
+        default:
+            return;
+    }
+}
+
+void finishUpload() {
+    StorageGuard lock(storageMutex());
+    if (!allowChange()) {
+        discardUpload();
+        return;
+    }
+    if (upload.error || !upload.complete) {
+        discardUpload();
+        server.send(upload.error ? upload.error : 400, "text/plain",
+                    upload.error == 409 ? "A file with that name already exists" : "Upload failed");
+        return;
+    }
+    if (volume->exists(upload.destination.c_str()) ||
+        !volume->rename(upload.temporary.c_str(), upload.destination.c_str())) {
+        discardUpload();
+        server.send(409, "text/plain", "Cannot save the uploaded file");
+        return;
+    }
+    upload.temporary = "";
+    upload.complete = false;
+    logRate("uploaded", upload.bytes, upload.started);
+    redirectTo(upload.directory);
+}
+
+void makeDirectory() {
+    StorageGuard lock(storageMutex());
+    if (!allowChange()) {
+        return;
+    }
+    const String folder = server.arg("dir");
+    const String name = server.arg("name");
+    const String path = childPath(folder, name);
+    if (!safePath(folder) || !safeName(name) || !safePath(path)) {
+        server.send(400, "text/plain", "Invalid folder name");
+    } else if (volume->exists(path.c_str()) || !volume->mkdir(path.c_str(), false)) {
+        server.send(409, "text/plain", "Cannot create this folder");
+    } else {
+        redirectTo(folder);
+    }
+}
+
+void deleteItem() {
+    StorageGuard lock(storageMutex());
+    if (!allowChange()) {
+        return;
+    }
+    const String path = server.arg("path");
+    if (!safePath(path) || path == "/") {
+        server.send(400, "text/plain", "Invalid file or folder");
+        return;
+    }
+    FsFile file = volume->open(path.c_str(), O_RDONLY);
+    if (!file) {
+        server.send(404, "text/plain", "Item not found");
+        return;
+    }
+    const bool directory = file.isDir();
+    file.close();
+    if (!(directory ? volume->rmdir(path.c_str()) : volume->remove(path.c_str()))) {
+        server.send(409, "text/plain", "Cannot delete this item. A folder must be empty");
+        return;
+    }
+    const int slash = path.lastIndexOf('/');
+    redirectTo(slash > 0 ? path.substring(0, slash) : String("/"));
+}
+}
+
+bool startWlanFiles(FsVolume &files, FsBlockDevice &card, Print &log, bool usbNetwork) {
+    volume = &files;
+    serialLog = &log;
+    if (!volume->begin(&card, false, 1) && !volume->begin(&card, false, 0)) {
+        return false;
+    }
+
+    FsFile config = volume->open(ConfigPath, O_RDONLY);
+    const bool valid = config && !config.isDir() &&
+                       readLine(config, ssid, 35) && readLine(config, password, 64);
+    if (config) {
+        config.close();
+    }
+    if (ssid.startsWith("\xef\xbb\xbf")) {
+        ssid.remove(0, 3);
+    }
+    if (!valid || ssid.isEmpty() || ssid.length() > 32) {
+        ssid = "";
+        password = "";
+        if (!usbNetwork) {
+            volume->end();
+            return false;
+        }
+    }
+
+    snprintf(accessCode, sizeof(accessCode), "%08lu",
+             static_cast<unsigned long>(esp_random() % 100000000));
+    const uint32_t tokenHigh = esp_random();
+    const uint32_t tokenLow = esp_random();
+    snprintf(actionToken, sizeof(actionToken), "%08lx%08lx",
+             static_cast<unsigned long>(tokenHigh), static_cast<unsigned long>(tokenLow));
+    server.on("/", HTTP_GET, showDirectory);
+    server.on("/download", HTTP_GET, downloadFile);
+    server.on("/upload", HTTP_POST, finishUpload, uploadData);
+    server.on("/mkdir", HTTP_POST, makeDirectory);
+    server.on("/delete", HTTP_POST, deleteItem);
+    if (usbNetwork) {
+        server.begin();
+        if (xTaskCreate([](void *) {
+                for (;;) {
+                    server.handleClient();
+                    vTaskDelay(pdMS_TO_TICKS(2));
+                }
+            }, "usb-files", 8192, nullptr, 1, nullptr) != pdPASS) {
+            server.stop();
+            volume->end();
+            return false;
+        }
+        showUsbFileAccess();
+    }
+    if (!ssid.isEmpty()) {
+        resumeWlanFiles();
+        if (usbNetwork) {
+            showUsbFileAccess();
+        }
+    }
+    return true;
+}
+
+void showUsbFileAccess() {
+    showWlanAccess(UsbNetworkAddress, Port, accessCode);
+}
+
+void resumeWlanFiles() {
+    if (ssid.isEmpty()) {
+        return;
+    }
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(ssid.c_str(), password.c_str());
+    showScreen(Screen::Wlan, "Connecting to router...");
+    serialLog->println("WLAN: connecting to configured network");
+}
+
+void pauseWlanFiles() {
+    if (listening) {
+        server.stop();
+        listening = false;
+    }
+    lastAddress = IPAddress();
+    discardUpload();
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(true);
+}
+
+void pollWlanFiles() {
+    if (WiFi.status() != WL_CONNECTED) {
+        if (listening) {
+            server.stop();
+            listening = false;
+            showScreen(Screen::Wlan, "Reconnecting to router...");
+        }
+        return;
+    }
+
+    const IPAddress address = WiFi.localIP();
+    if (!listening || address != lastAddress) {
+        if (listening) {
+            server.stop();
+        }
+        server.begin();
+        listening = true;
+        lastAddress = address;
+        const String host = address.toString();
+        showWlanAccess(host.c_str(), Port, accessCode);
+        serialLog->printf("WLAN: http://%s:%u (user %s, code on LCD)\r\n", host.c_str(), Port, User);
+    }
+    server.handleClient();
+}

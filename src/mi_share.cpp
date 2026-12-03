@@ -2,6 +2,10 @@
 #include "mi_share.h"
 #include <BLEDevice.h>
 #include <WiFi.h>
+#if MISHARE_WIFI_ONLY_TRANSFER
+#include <esp_bt.h>
+#include <esp_wifi.h>
+#endif
 #include <atomic>
 #include <mbedtls/aes.h>
 #include <mbedtls/base64.h>
@@ -202,16 +206,24 @@ bool pollMiShareDiscovery(Print &log, bool usbOwnsCard) {
 }
 
 void receiveMiShare(Print &log, FsBlockDevice &storage) {
-    const Offer offer = lastOffer;
-    pendingOffer = false;
-    triedOffer = offer;
-    attemptedAt = millis();
     FsVolume volume;
     if (!volume.begin(&storage, false, 1) && !volume.begin(&storage, false, 0)) {
+        triedOffer = lastOffer;
+        attemptedAt = millis();
+        pendingOffer = false;
         showScreen(Screen::Error, "Cannot mount microSD");
         log.println("MiShare: cannot mount microSD");
         return;
     }
+    receiveMiShare(log, volume);
+    volume.end();
+}
+
+void receiveMiShare(Print &log, FsVolume &volume) {
+    const Offer offer = lastOffer;
+    pendingOffer = false;
+    triedOffer = offer;
+    attemptedAt = millis();
 
     auto *advertiser = BLEDevice::getAdvertising();
     advertiser->stop();
@@ -383,7 +395,21 @@ void receiveMiShare(Print &log, FsBlockDevice &storage) {
         }
         log.printf("MiShare: HTTPS server %s:9999 (gateway %s)\r\n",
                    server.toString().c_str(), gateway.toString().c_str());
+#if MISHARE_WIFI_ONLY_TRANSFER
+        // IDF 4.4 cannot disable Wi-Fi modem sleep with the BT controller active.
+        BLEDevice::deinit(false);
+        const auto btState = esp_bt_controller_get_status();
+        const esp_err_t noSleep = btState == ESP_BT_CONTROLLER_STATUS_IDLE
+            ? esp_wifi_set_ps(WIFI_PS_NONE) : ESP_ERR_INVALID_STATE;
+        log.printf("MiShare: Wi-Fi-only test, BT state %d, disable modem sleep %s\r\n",
+                   int(btState), esp_err_to_name(noSleep));
+#endif
         const bool success = pullMiShareFiles(log, volume, server, alternate, deviceId, offer.task);
+#if MISHARE_WIFI_ONLY_TRANSFER
+        if (noSleep == ESP_OK) {
+            esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        }
+#endif
         showScreen(success ? Screen::Complete : Screen::Error,
                    success ? "Reconnect USB to view files" : "See serial log");
         log.println(success ? "MiShare: transfer complete" : "MiShare: transfer failed");
@@ -398,6 +424,8 @@ void receiveMiShare(Print &log, FsBlockDevice &storage) {
     }
     WiFi.setAutoReconnect(false);
     WiFi.disconnect(true);
-    volume.end();
+#if MISHARE_WIFI_ONLY_TRANSFER
+    BLEDevice::init(DeviceName);
+#endif
     startMiShareDiscovery(log);
 }

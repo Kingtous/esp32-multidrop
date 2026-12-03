@@ -5,3 +5,4 @@
 void startMiShareDiscovery(Print &log);
 bool pollMiShareDiscovery(Print &log, bool usbOwnsCard);
 void receiveMiShare(Print &log, FsBlockDevice &storage);
+void receiveMiShare(Print &log, FsVolume &volume);

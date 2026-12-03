@@ -23,3 +23,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+
+TinyUSB 0.16.0 NCM driver
+https://github.com/hathach/tinyusb/blob/0.16.0/src/class/net/ncm_device.c
+The upstream MIT notice is retained in src/tinyusb_ncm.c.

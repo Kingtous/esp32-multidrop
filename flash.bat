@@ -9,6 +9,11 @@ rem    flash.bat            build, wait for BOOT/download port, flash
 rem    flash.bat COM7       build, flash on COM7
 rem ============================================================
 
+rem Alternate launchers pass their PlatformIO environment as argument 2.
+set "FLASH_ENV=esp32-s3-geek"
+if /i "%~2"=="esp32-s3-geek-wifi-only" set "FLASH_ENV=esp32-s3-geek-wifi-only"
+if /i "%~2"=="esp32-s3-geek-usb-network" set "FLASH_ENV=esp32-s3-geek-usb-network"
+
 rem --- locate PlatformIO ---
 rem Prefer the standalone PlatformIO install: the pio from a conda/PATH
 rem environment can have a broken SCons (No module named SCons.Tool.FortranCommon).
@@ -29,8 +34,8 @@ echo  ESP32 MultiDrop  -  build + flash
 echo ============================================
 echo.
 
-echo [1/2] Building...
-"%PIO%" run
+echo [1/2] Building %FLASH_ENV%...
+"%PIO%" run -e "%FLASH_ENV%"
 if errorlevel 1 (
     echo.
     echo [ERROR] Build failed.
@@ -59,11 +64,11 @@ goto wait
 :flash
 echo.
 echo       Flashing on %PORT% ...
-"%PIO%" run -t upload --upload-port %PORT%
+"%PIO%" run -e "%FLASH_ENV%" -t upload --upload-port "%PORT%"
 if errorlevel 1 (
     echo.
     echo [ERROR] Upload failed. Make sure the board is in download mode
-    echo         (unplug, hold BOOT, plug back in, release BOOT).
+    echo         ^(unplug, hold BOOT, plug back in, release BOOT^).
     exit /b 1
 )
 

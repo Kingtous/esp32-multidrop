@@ -62,6 +62,7 @@ const char *title(Screen screen) {
         case Screen::Receive: return "Receiving";
         case Screen::Complete: return "Transfer done";
         case Screen::Error: return "Check device";
+        case Screen::Wlan: return "WLAN files";
     }
     return "";
 }
@@ -160,4 +161,13 @@ void showReceiveProgress(uint64_t received, uint64_t expected) {
              static_cast<unsigned long long>(received / 1024),
              static_cast<unsigned long long>(expected / 1024));
     drawMeter(text, percent * 210 / 100);
+}
+
+void showWlanAccess(const char *address, uint16_t port, const char *code) {
+    char url[36];
+    snprintf(url, sizeof(url), "http://%s:%u", address, unsigned(port));
+    showScreen(Screen::Wlan, url);
+    char login[31];
+    snprintf(login, sizeof(login), "User: tk    Code: %s", code);
+    drawText(16, 102, 1, Ink, login);
 }

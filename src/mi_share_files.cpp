@@ -1,4 +1,5 @@
 #include "display.h"
+#include "storage_guard.h"
 #include "mi_share_files.h"
 
 #include <ArduinoJson.h>
@@ -62,6 +63,13 @@ private:
     HTTPClient &http;
 };
 
+struct NetworkTiming {
+    uint32_t headersMs = 0;
+    uint64_t readUs = 0;
+    uint64_t idleUs = 0;
+    bool measuredBody = false;
+};
+
 class PhoneApi {
 public:
     PhoneApi(Print &log, IPAddress server, uint16_t receiver, uint16_t task)
@@ -76,6 +84,9 @@ public:
 
     GetResult get(const char *endpoint, Stream &sink, const String &id = "",
                   const uint64_t *expected = nullptr) {
+        if (expected) {
+            fileTiming = {};
+        }
         const auto result = getOnce(endpoint, sink, id, expected);
         if (expected && result == GetResult::ConnectionFailed) {
             // A stale keep-alive socket can close between fileinfo and file.
@@ -86,6 +97,8 @@ public:
         }
         return result;
     }
+
+    const NetworkTiming &timing() const { return fileTiming; }
 
     bool post(const char *endpoint, JsonDocument &data, Stream *response = nullptr) {
         return postOn(transferTls, transferHttp, endpoint, data, response, true);
@@ -114,7 +127,11 @@ private:
             const char *headers[] = {"Transfer-Encoding"};
             http.collectHeaders(headers, 1);
         }
+        const uint32_t started = millis();
         const int status = http.GET();
+        if (expected) {
+            fileTiming.headersMs += millis() - started;
+        }
         logStatus("GET", endpoint, status, tls);
         if (status != HTTP_CODE_OK) {
             request.closeConnection();
@@ -177,9 +194,12 @@ private:
 
     GetResult readFileBody(WiFiClientSecure &tls, Stream &sink, uint64_t remaining) {
         uint32_t lastData = millis();
+        fileTiming.measuredBody = true;
         while (remaining) {
             const size_t requested = std::min<uint64_t>(remaining, sizeof(fileReadBuffer));
+            const uint32_t readStarted = micros();
             const int bytes = tls.read(fileReadBuffer, requested);
+            fileTiming.readUs += micros() - readStarted;
             if (bytes > 0) {
                 if (sink.write(fileReadBuffer, bytes) != size_t(bytes)) {
                     return GetResult::ResponseFailed;
@@ -191,7 +211,9 @@ private:
                            static_cast<unsigned long long>(remaining));
                 return GetResult::ResponseFailed;
             } else {
+                const uint32_t idleStarted = micros();
                 delay(1);
+                fileTiming.idleUs += micros() - idleStarted;
             }
         }
         return GetResult::Ok;
@@ -226,6 +248,7 @@ private:
     HTTPClient transferHttp;
     WiFiClientSecure progressTls;
     HTTPClient progressHttp;
+    NetworkTiming fileTiming;
 };
 
 // Only the active MiShare receiver owns this buffer and the microSD file system.
@@ -261,9 +284,13 @@ public:
                 return 0;
             }
         }
+        const uint32_t hashStarted = micros();
         mbedtls_md5_update_ret(&md5, data, size);
+        hashUs += micros() - hashStarted;
         received += size;
+        const uint32_t screenStarted = micros();
         showReceiveProgress(received, expected);
+        screenUs += micros() - screenStarted;
         if (millis() - lastReport >= ProgressReportIntervalMs) {
             // Each request refreshes the phone sender's ten-second idle timer.
             report["data"]["code"] = 4;
@@ -284,13 +311,19 @@ public:
     uint64_t receivedBytes() const { return received; }
     uint32_t cardWriteMs() const { return (writeMicros + 500) / 1000; }
     uint32_t progressReportMs() const { return reportMs; }
+    uint32_t hashMs() const { return (hashUs + 500) / 1000; }
+    uint32_t screenMs() const { return (screenUs + 500) / 1000; }
 
     bool finish(char (&hex)[33]) {
         if (failed || received != expected || !flushBuffer()) {
             return false;
         }
         const uint32_t started = micros();
-        const bool synced = file.sync();
+        bool synced;
+        {
+            StorageGuard lock(storageMutex());
+            synced = file.sync();
+        }
         writeMicros += micros() - started;
         if (!synced) {
             log.printf("MiShare: microSD sync failed, SdFat error 0x%02x\r\n",
@@ -311,7 +344,11 @@ private:
             return true;
         }
         const uint32_t started = micros();
-        const size_t written = file.write(downloadBuffer, buffered);
+        size_t written;
+        {
+            StorageGuard lock(storageMutex());
+            written = file.write(downloadBuffer, buffered);
+        }
         writeMicros += micros() - started;
         if (written != buffered) {
             log.printf("MiShare: microSD write failed at %llu bytes, wrote %u/%u, SdFat error 0x%02x\r\n",
@@ -335,6 +372,8 @@ private:
     size_t buffered = 0;
     uint32_t lastReport;
     uint64_t writeMicros = 0;
+    uint64_t hashUs = 0;
+    uint64_t screenUs = 0;
     uint32_t reportMs = 0;
     bool failed = false;
     mbedtls_md5_context md5;
@@ -351,9 +390,12 @@ bool saveFile(Print &log, PhoneApi &api, FsVolume &volume, JsonObjectConst info)
     char prefix[9];
     snprintf(prefix, sizeof(prefix), "%08lx", static_cast<unsigned long>(esp_random()));
     const String stem = String("/MultiDrop/") + prefix + '_' + name;
-    const String temporary = stem + ".part";
-    if (volume.exists(stem.c_str())) {
-        return false;
+    const String temporary = String("/MultiDrop/.multidrop-rx-") + prefix;
+    {
+        StorageGuard lock(storageMutex());
+        if (volume.exists(stem.c_str())) {
+            return false;
+        }
     }
 
     JsonDocument report;
@@ -364,7 +406,11 @@ bool saveFile(Print &log, PhoneApi &api, FsVolume &volume, JsonObjectConst info)
     report["data"]["dstpath"] = "/MultiDrop";
     api.post("report", report);
 
-    FsFile file = volume.open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL);
+    FsFile file;
+    {
+        StorageGuard lock(storageMutex());
+        file = volume.open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL);
+    }
     if (!file) {
         log.println("MiShare: cannot create temporary file on microSD");
         return false;
@@ -379,20 +425,32 @@ bool saveFile(Print &log, PhoneApi &api, FsVolume &volume, JsonObjectConst info)
                static_cast<unsigned long long>(download.receivedBytes()),
                static_cast<unsigned long long>(size));
     const bool received = result == GetResult::Ok && download.finish(digest);
-    const bool closed = file.close();
     const char *expectedMd5 = info["md5"] | "";
-    if (!received || !closed || (*expectedMd5 && strcasecmp(expectedMd5, digest)) ||
-        !volume.rename(temporary.c_str(), stem.c_str())) {
-        log.println("MiShare: file download, checksum or final save failed");
-        volume.remove(temporary.c_str());
-        return false;
+    {
+        StorageGuard lock(storageMutex());
+        const bool closed = file.close();
+        if (!received || !closed || (*expectedMd5 && strcasecmp(expectedMd5, digest)) ||
+            volume.exists(stem.c_str()) || !volume.rename(temporary.c_str(), stem.c_str())) {
+            log.println("MiShare: file download, checksum or final save failed");
+            volume.remove(temporary.c_str());
+            return false;
+        }
     }
 
     report["data"]["code"] = 4;
     const uint32_t elapsed = std::max<uint32_t>(1, millis() - started);
-    log.printf("MiShare: file timing microSD %lu ms, progress HTTPS %lu ms\r\n",
+    const auto &network = api.timing();
+    log.printf("MiShare: file timing GET headers %lu ms, microSD %lu ms, progress HTTPS %lu ms, screen %lu ms, MD5 %lu ms\r\n",
+               static_cast<unsigned long>(network.headersMs),
                static_cast<unsigned long>(download.cardWriteMs()),
-               static_cast<unsigned long>(download.progressReportMs()));
+               static_cast<unsigned long>(download.progressReportMs()),
+               static_cast<unsigned long>(download.screenMs()),
+               static_cast<unsigned long>(download.hashMs()));
+    if (network.measuredBody) {
+        log.printf("MiShare: file body TLS read %llu ms, waiting for data %llu ms\r\n",
+                   static_cast<unsigned long long>((network.readUs + 500) / 1000),
+                   static_cast<unsigned long long>((network.idleUs + 500) / 1000));
+    }
     report["data"]["cur"] = size;
     report["data"]["total"] = size;
     api.post("report", report);
@@ -411,9 +469,12 @@ bool saveFile(Print &log, PhoneApi &api, FsVolume &volume, JsonObjectConst info)
 
 bool pullMiShareFiles(Print &log, FsVolume &volume, IPAddress server, IPAddress alternate,
                       uint16_t receiver, uint16_t task) {
-    if (!volume.exists("/MultiDrop") && !volume.mkdir("/MultiDrop")) {
-        log.println("MiShare: cannot create MultiDrop directory on microSD");
-        return false;
+    {
+        StorageGuard lock(storageMutex());
+        if (!volume.exists("/MultiDrop") && !volume.mkdir("/MultiDrop")) {
+            log.println("MiShare: cannot create MultiDrop directory on microSD");
+            return false;
+        }
     }
     PhoneApi api(log, server, receiver, task);
     for (unsigned batch = 0; batch < 16; ++batch) {

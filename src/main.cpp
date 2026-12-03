@@ -1,3 +1,5 @@
+#include "usb_network.h"
+#include "wlan_files.h"
 #include "display.h"
 #include "mi_share.h"
 #include <Arduino.h>
@@ -6,6 +8,9 @@
 #include <cstring>
 #include <USB.h>
 #include <USBMSC.h>
+#ifdef MULTIDROP_USB_NCM
+#include <WiFi.h>
+#endif
 #include <driver/sdmmc_host.h>
 #include <esp_attr.h>
 #include <esp_system.h>
@@ -13,7 +18,9 @@
 
 namespace {
 constexpr uint16_t SectorSize = 512;
+#ifndef MULTIDROP_USB_NCM
 USBMSC disk;
+#endif
 USBCDC console;
 sdmmc_card_t card;
 constexpr size_t SectorsPerBatch = 8;
@@ -40,6 +47,10 @@ public:
         return transfer(lba, 0, const_cast<uint8_t *>(data), count * SectorSize, true) >= 0;
     }
 };
+
+CardBlocks storage;
+FsVolume wlanVolume;
+bool wlanMode;
 
 // TinyUSB may split a single sector across callbacks.
 int32_t CardBlocks::transfer(uint32_t lba, uint32_t offset, uint8_t *buffer,
@@ -129,6 +140,24 @@ void setup() {
                    int(bootReason), resetReasonName(bootReason),
                    unsigned(esp_get_free_heap_size()));
     cardStatus = initCard();
+    initDisplay();
+#ifdef MULTIDROP_USB_NCM
+    USB.productName("MultiDrop USB Network");
+    const bool ncmReady = startUsbNetwork(console);
+    const bool usbReady = USB.begin();
+    const bool usbNetwork = ncmReady && usbReady;
+    wlanMode = usbNetwork && cardStatus == ESP_OK &&
+               startWlanFiles(wlanVolume, storage, console, true);
+    if (!wlanMode) {
+        showScreen(Screen::Error, usbNetwork ? "Cannot mount microSD" : "USB network failed");
+    } else {
+        startMiShareDiscovery(console);
+    }
+#else
+    wlanMode = cardStatus == ESP_OK && startWlanFiles(wlanVolume, storage, console);
+    if (wlanMode) {
+        mediaOwner.store(MediaOwner::Receiver);
+    }
     if (cardStatus == ESP_OK) {
         disk.vendorID("ESP32");
         disk.productID("microSD");
@@ -164,19 +193,57 @@ void setup() {
         if (!disk.begin(card.csd.capacity, SectorSize)) {
             cardStatus = ESP_FAIL;
         }
-        disk.mediaPresent(cardStatus == ESP_OK);
+        disk.mediaPresent(cardStatus == ESP_OK && !wlanMode);
     }
     USB.productName("ESP32 MultiDrop");
     USB.begin();
-    initDisplay();
-    showScreen(cardStatus == ESP_OK ? Screen::Usb : Screen::Error,
-               cardStatus == ESP_OK ? "microSD ready" : esp_err_to_name(cardStatus));
+    if (!wlanMode) {
+        showScreen(cardStatus == ESP_OK ? Screen::Usb : Screen::Error,
+                   cardStatus == ESP_OK ? "microSD ready" : esp_err_to_name(cardStatus));
+    }
     if (cardStatus == ESP_OK) {
         startMiShareDiscovery(console);
     }
+#endif
 }
 
 void loop() {
+#ifdef MULTIDROP_USB_NCM
+    if (wlanMode && pollMiShareDiscovery(console, false)) {
+        // Switch only the Wi-Fi interface; the USB HTTP task keeps serving the card.
+        if (WiFi.getMode() != WIFI_OFF) {
+            WiFi.setAutoReconnect(false);
+            WiFi.disconnect(true);
+        }
+        receiveMiShare(console, wlanVolume);
+        resumeWlanFiles();
+        showUsbFileAccess();
+    }
+    delay(20);
+#else
+    if (wlanMode) {
+        while (console.available()) {
+            if (console.read() == 'u') {
+                pauseWlanFiles();
+                wlanVolume.end();
+                wlanMode = false;
+                mediaOwner.store(MediaOwner::Usb);
+                disk.mediaPresent(cardStatus == ESP_OK);
+                showScreen(Screen::Usb, "microSD ready");
+                console.println("WLAN: switched to USB storage");
+                return;
+            }
+        }
+        if (pollMiShareDiscovery(console, false)) {
+            pauseWlanFiles();
+            receiveMiShare(console, wlanVolume);
+            resumeWlanFiles();
+        }
+        pollWlanFiles();
+        delay(2);
+        return;
+    }
+
     static uint32_t lastStatus;
     static uint32_t lastUsbSample;
     static uint32_t lastUsbWritten;
@@ -203,7 +270,6 @@ void loop() {
     if (cardStatus == ESP_OK && pollMiShareDiscovery(console, owner == MediaOwner::Usb)) {
         auto expected = MediaOwner::Ejected;
         if (mediaOwner.compare_exchange_strong(expected, MediaOwner::Receiver)) {
-            CardBlocks storage;
             receiveMiShare(console, storage);
             mediaOwner.store(MediaOwner::Ejected);
         }
@@ -217,4 +283,5 @@ void loop() {
                        unsigned(esp_get_free_heap_size()));
     }
     delay(20);
+#endif
 }
