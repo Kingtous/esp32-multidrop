@@ -8,6 +8,7 @@
 #include <USBMSC.h>
 #include <driver/sdmmc_host.h>
 #include <esp_attr.h>
+#include <esp_system.h>
 #include <sdmmc_cmd.h>
 
 namespace {
@@ -15,7 +16,8 @@ constexpr uint16_t SectorSize = 512;
 USBMSC disk;
 USBCDC console;
 sdmmc_card_t card;
-DMA_ATTR uint8_t sector[SectorSize];
+constexpr size_t SectorsPerBatch = 8;
+DMA_ATTR uint8_t sector[SectorsPerBatch * SectorSize];
 
 enum class MediaOwner { Usb, Ejected, Receiver };
 std::atomic<MediaOwner> mediaOwner{MediaOwner::Usb};
@@ -50,15 +52,20 @@ int32_t CardBlocks::transfer(uint32_t lba, uint32_t offset, uint8_t *buffer,
         const uint64_t position = start + done;
         const size_t block = position / SectorSize;
         const size_t within = position % SectorSize;
-        const size_t count = std::min<size_t>(length - done, SectorSize - within);
+        const size_t remaining = length - done;
+        const size_t blocks = within == 0
+            ? std::min(remaining / SectorSize, SectorsPerBatch) : 0;
+        const size_t count = blocks ? blocks * SectorSize
+                                    : std::min<size_t>(remaining, SectorSize - within);
+        const size_t ioBlocks = blocks ? blocks : 1;
 
-        if ((!write || count != SectorSize) &&
-            sdmmc_read_sectors(&card, sector, block, 1) != ESP_OK) {
+        if ((!write || !blocks) &&
+            sdmmc_read_sectors(&card, sector, block, ioBlocks) != ESP_OK) {
             return -1;
         }
         if (write) {
             memcpy(sector + within, buffer + done, count);
-            if (sdmmc_write_sectors(&card, sector, block, 1) != ESP_OK) {
+            if (sdmmc_write_sectors(&card, sector, block, ioBlocks) != ESP_OK) {
                 return -1;
             }
         } else {
@@ -95,10 +102,32 @@ esp_err_t initCard() {
 }
 
 esp_err_t cardStatus;
+esp_reset_reason_t bootReason;
+
+const char *resetReasonName(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON: return "power-on";
+        case ESP_RST_EXT: return "external";
+        case ESP_RST_SW: return "software";
+        case ESP_RST_PANIC: return "panic";
+        case ESP_RST_INT_WDT: return "interrupt watchdog";
+        case ESP_RST_TASK_WDT: return "task watchdog";
+        case ESP_RST_WDT: return "watchdog";
+        case ESP_RST_DEEPSLEEP: return "deep sleep";
+        case ESP_RST_BROWNOUT: return "brownout";
+        case ESP_RST_SDIO: return "SDIO";
+        default: return "unknown";
+    }
+}
 }
 
 void setup() {
     console.begin(115200);
+    bootReason = esp_reset_reason();
+    delay(500);
+    console.printf("\r\nMultiDrop boot: reset=%d (%s), heap=%u\r\n",
+                   int(bootReason), resetReasonName(bootReason),
+                   unsigned(esp_get_free_heap_size()));
     cardStatus = initCard();
     if (cardStatus == ESP_OK) {
         disk.vendorID("ESP32");
@@ -181,8 +210,11 @@ void loop() {
     }
     if (console && millis() - lastStatus >= 1000) {
         lastStatus = millis();
-        console.printf("microSD: %s, sectors: %lu\r\n", esp_err_to_name(cardStatus),
-                       static_cast<unsigned long>(card.csd.capacity));
+        console.printf("microSD: %s, sectors: %lu, reset: %s, heap: %u\r\n",
+                       esp_err_to_name(cardStatus),
+                       static_cast<unsigned long>(card.csd.capacity),
+                       resetReasonName(bootReason),
+                       unsigned(esp_get_free_heap_size()));
     }
     delay(20);
 }

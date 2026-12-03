@@ -127,7 +127,8 @@ bool initDiscovery() {
     };
     const uint8_t capabilities[] = {
         0x24, uint8_t(deviceId), uint8_t(deviceId >> 8),
-        0x38, 0x40, 0x0c, 0x30,
+        // Capability bit 3 advertises 5 GHz support. The ESP32-S3 is 2.4 GHz only.
+        0x38, 0x40, 0x04, 0x30,
     };
     std::string data(reinterpret_cast<const char *>(header), sizeof(header));
     data.append(DeviceName, nameLength);
@@ -253,25 +254,46 @@ void receiveMiShare(Print &log, FsBlockDevice &storage) {
 
     char ssid[24];
     snprintf(ssid, sizeof(ssid), offer.direct ? "DIRECT-%04x" : "ap_mishare_%04x", unsigned(offer.sender));
-    log.printf("MiShare: target SSID \"%s\" PSK \"%s\" channel hint %u\r\n",
-               ssid, reinterpret_cast<const char *>(password), unsigned(offer.channel));
+    log.printf("MiShare: target SSID \"%s\", channel hint %u\r\n",
+               ssid, unsigned(offer.channel));
 
+    // Flush after every step: on a panic the USB CDC TX buffer is lost, so an
+    // unflushed line may not be the last one executed.
+    const auto step = [&log](const char *text) {
+        log.println(text);
+        log.flush();
+        delay(20);
+    };
+
+    step("MiShare: wifi step 1 persistent");
     WiFi.persistent(false);
+    step("MiShare: wifi step 2 mode STA");
     WiFi.mode(WIFI_STA);
+    step("MiShare: wifi step 3 autoReconnect false");
     WiFi.setAutoReconnect(false);
-    WiFi.setSleep(false);
+    // NOTE: do not call WiFi.setSleep(false) here. On this core (ESP32-S3 +
+    // BLE advertising) esp_wifi_set_ps(WIFI_PS_NONE) panics.
     disconnectReason.store(0);
+    step("MiShare: wifi step 4 event register");
     const auto event = WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
         disconnectReason.store(info.wifi_sta_disconnected.reason);
     }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    step("MiShare: wifi step 5 event registered");
 
     // List what the 2.4 GHz radio can actually see. A hidden phone AP shows up
     // with an empty SSID, so also match on the channel hinted by the offer.
     showScreen(Screen::Connecting, "Scanning for phone AP");
+    // Give the phone a moment to bring its temporary AP up after the accept.
+    delay(1500);
+    step("MiShare: wifi step 6 scan start");
     const int networkCount = WiFi.scanNetworks(false, true);
+    log.printf("MiShare: wifi step 7 scan done %d, heap %u\r\n",
+               networkCount, unsigned(esp_get_free_heap_size()));
+    log.flush();
     bool apSeen = false;
     int apChannel = offer.channel;
     log.printf("MiShare: scan found %d networks\r\n", networkCount);
+    log.flush();
     for (int i = 0; i < networkCount; ++i) {
         const String seenSsid = WiFi.SSID(i);
         const int seenChannel = WiFi.channel(i);
@@ -316,6 +338,9 @@ void receiveMiShare(Print &log, FsBlockDevice &storage) {
         const uint32_t sinceAttempt = now - lastAttempt;
         if (attempt == 0 || (retry && sinceAttempt >= 1500) || sinceAttempt >= 10000) {
             const int channel = attempt == 0 && apChannel > 0 && apChannel <= 14 ? apChannel : 0;
+            log.printf("MiShare: calling WiFi.begin attempt %u, channel %d\r\n",
+                       unsigned(attempt + 1), channel);
+            log.flush();
             const auto status = WiFi.begin(ssid, reinterpret_cast<const char *>(password), channel);
             ++attempt;
             log.printf("MiShare: Wi-Fi attempt %u, channel %d, status %d\r\n",
@@ -336,16 +361,29 @@ void receiveMiShare(Print &log, FsBlockDevice &storage) {
                    ssid, WiFi.localIP().toString().c_str(),
                    WiFi.gatewayIP().toString().c_str(),
                    WiFi.subnetMask().toString().c_str(), int(WiFi.channel()), int(WiFi.RSSI()));
-        IPAddress server = WiFi.gatewayIP();
-        if (offer.hasHost) {
-            const IPAddress advertised(192, 168, offer.hostTail[0], offer.hostTail[1]);
+        const IPAddress local = WiFi.localIP();
+        const IPAddress gateway = WiFi.gatewayIP();
+        IPAddress server = gateway;
+        IPAddress alternate;
+        if (offer.hasHost && (offer.hostTail[0] || offer.hostTail[1])) {
+            // The APK advertises only the last two octets, including on 10.x hotspots.
+            const IPAddress advertised(local[0], local[1], offer.hostTail[0], offer.hostTail[1]);
             const uint32_t mask = WiFi.subnetMask();
-            if ((uint32_t(advertised) & mask) == (uint32_t(WiFi.localIP()) & mask)) {
+            if (advertised != local &&
+                (uint32_t(advertised) & mask) == (uint32_t(local) & mask)) {
                 server = advertised;
+                alternate = gateway;
+            } else {
+                // The sender may bind HTTPS to its 192.168.x.x Wi-Fi address
+                // even when Android assigns the tethering link a 10.x subnet.
+                alternate = IPAddress(192, 168, offer.hostTail[0], offer.hostTail[1]);
             }
+            log.printf("MiShare: BLE host suffix %u.%u\r\n",
+                       unsigned(offer.hostTail[0]), unsigned(offer.hostTail[1]));
         }
-        log.printf("MiShare: joined %s, pulling files\r\n", ssid);
-        const bool success = pullMiShareFiles(log, volume, server, deviceId, offer.task);
+        log.printf("MiShare: HTTPS server %s:9999 (gateway %s)\r\n",
+                   server.toString().c_str(), gateway.toString().c_str());
+        const bool success = pullMiShareFiles(log, volume, server, alternate, deviceId, offer.task);
         showScreen(success ? Screen::Complete : Screen::Error,
                    success ? "Reconnect USB to view files" : "See serial log");
         log.println(success ? "MiShare: transfer complete" : "MiShare: transfer failed");
