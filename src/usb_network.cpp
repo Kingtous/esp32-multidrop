@@ -28,8 +28,7 @@ QueueHandle_t transmitQueue;
 std::atomic<bool> linkUp{false};
 std::atomic<bool> drainPending{false};
 
-void drainTransmit(void *) {
-    drainPending.store(false);
+void drainTransmit() {
     Frame *frame;
     while (linkUp.load() && xQueuePeek(transmitQueue, &frame, 0) == pdTRUE) {
         if (!tud_network_can_xmit(frame->length)) {
@@ -39,6 +38,11 @@ void drainTransmit(void *) {
         tud_network_xmit(frame, frame->length);
         free(frame);
     }
+}
+
+void drainDeferred(void *) {
+    drainPending.store(false);
+    drainTransmit();
 }
 
 void clearTransmit() {
@@ -63,7 +67,7 @@ esp_err_t transmit(void *, void *data, size_t length) {
         return ESP_ERR_NO_MEM;
     }
     if (!drainPending.exchange(true)) {
-        usbd_defer_func(drainTransmit, nullptr, false);
+        usbd_defer_func(drainDeferred, nullptr, false);
     }
     return ESP_OK;
 }
@@ -87,7 +91,7 @@ uint16_t openNetwork(uint8_t port, const tusb_desc_interface_t *itf, uint16_t le
 
 bool completeTransfer(uint8_t port, uint8_t endpoint, xfer_result_t result, uint32_t bytes) {
     const bool handled = netd_xfer_cb(port, endpoint, result, bytes);
-    drainTransmit(nullptr);
+    drainTransmit();
     return handled;
 }
 

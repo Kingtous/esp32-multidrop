@@ -209,6 +209,9 @@ void setup() {
 
 void loop() {
 #ifdef MULTIDROP_USB_NCM
+    if (wlanMode) {
+        applyWlanSettings();
+    }
     if (wlanMode && pollMiShareDiscovery(console, false)) {
         // Switch only the Wi-Fi interface; the USB HTTP task keeps serving the card.
         if (WiFi.getMode() != WIFI_OFF) {

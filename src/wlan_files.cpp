@@ -4,6 +4,7 @@
 #include "usb_network.h"
 
 #include <WebServer.h>
+#include <detail/RequestHandler.h>
 #include <WiFi.h>
 #include <esp_system.h>
 #include <cstring>
@@ -12,12 +13,16 @@ namespace {
 constexpr uint16_t Port = 80;
 constexpr char User[] = "tk";
 constexpr char ConfigPath[] = "/WLAN.txt";
+constexpr char ConfigStage[] = "/.multidrop-upload-wlan-new";
+constexpr char ConfigBackup[] = "/.multidrop-upload-wlan-old";
 constexpr char TempPrefix[] = ".multidrop-upload-";
 WebServer server(Port);
 FsVolume *volume;
 Print *serialLog;
 String ssid;
 String password;
+bool wlanPending;
+bool usbMode;
 char accessCode[9];
 char actionToken[17];
 bool listening;
@@ -165,6 +170,102 @@ button,input{font:inherit}button{background:#294458;color:#eef4ff;border:0;borde
 form{margin:0}td form{display:inline}footer{margin-top:1rem;color:#adbac9}
 </style><header><strong>MultiDrop</strong><h1>TF card files</h1></header><main>)HTML";
 
+void showWlanSettings() {
+    if (!authenticated()) {
+        return;
+    }
+    String configured;
+    bool pending;
+    {
+        StorageGuard lock(storageMutex());
+        configured = ssid;
+        pending = wlanPending;
+    }
+    String status = configured.isEmpty() ? "No Wi-Fi configured" : "Waiting for Wi-Fi";
+    if (pending) {
+        status = "Applying settings";
+    } else if (!configured.isEmpty() && WiFi.status() == WL_CONNECTED &&
+               WiFi.SSID() == configured) {
+        status = "Connected &middot; " + WiFi.localIP().toString();
+    }
+    server.sendHeader("Cache-Control", "no-store");
+    server.sendHeader("X-Frame-Options", "DENY");
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/html; charset=utf-8", "");
+    server.sendContent_P(PageStart);
+    server.sendContent("<p><a href=\"/\">Back to files</a></p><h2>Wi-Fi settings</h2><p>" + status +
+                       "</p><section><form method=post action=\"/wifi\">"
+                       "<input type=hidden name=token value=\"" + actionToken +
+                       "\"><p><label>Network name <input name=ssid required maxlength=32 value=\"" +
+                       htmlEscape(configured) + "\"></label></p>"
+                       "<p><label>Password <input type=password name=password maxlength=64 "
+                       "autocomplete=new-password></label></p>"
+                       "<p>Enter the password again when saving. Leave it empty for an open network.</p>"
+                       "<button>Save and connect</button></form></section></main></html>");
+    server.sendContent("");
+}
+
+bool validCredentialLine(const String &value) {
+    return strlen(value.c_str()) == value.length() &&
+           value.indexOf('\r') < 0 && value.indexOf('\n') < 0;
+}
+
+bool saveWlanConfig(const String &networkName, const String &key) {
+    StorageGuard lock(storageMutex());
+    FsFile staged = volume->open(ConfigStage, O_WRONLY | O_CREAT | O_TRUNC);
+    if (!staged) {
+        return false;
+    }
+    const String contents = networkName + "\n" + key + "\n";
+    const bool written = staged.write(contents.c_str(), contents.length()) == contents.length() &&
+                         staged.sync();
+    const bool closed = staged.close();
+    if (!written || !closed) {
+        return false;
+    }
+    if (volume->exists(ConfigPath)) {
+        if ((volume->exists(ConfigBackup) && !volume->remove(ConfigBackup)) ||
+            !volume->rename(ConfigPath, ConfigBackup)) {
+            return false;
+        }
+    }
+    if (!volume->rename(ConfigStage, ConfigPath)) {
+        if (volume->exists(ConfigBackup)) {
+            volume->rename(ConfigBackup, ConfigPath);
+        }
+        return false;
+    }
+    if (volume->exists(ConfigBackup)) {
+        volume->remove(ConfigBackup);
+    }
+    ssid = networkName;
+    password = key;
+    wlanPending = true;
+    return true;
+}
+
+void saveWlanSettings() {
+    if (!allowChange()) {
+        return;
+    }
+    const String networkName = server.arg("ssid");
+    const String key = server.arg("password");
+    bool validKey = key.isEmpty() || (key.length() >= 8 && key.length() <= 63);
+    if (key.length() == 64) {
+        validKey = strspn(key.c_str(), "0123456789abcdefABCDEF") == 64;
+    }
+    if (!server.hasArg("password") || networkName.isEmpty() || networkName.length() > 32 ||
+        !validCredentialLine(networkName) || networkName.startsWith("\xef\xbb\xbf") ||
+        !validCredentialLine(key) || !validKey) {
+        server.send(400, "text/plain", "Invalid SSID or Wi-Fi password");
+    } else if (!saveWlanConfig(networkName, key)) {
+        server.send(507, "text/plain", "Could not save Wi-Fi settings to TF card");
+    } else {
+        server.sendHeader("Location", "/wifi");
+        server.send(303, "text/plain", "");
+    }
+}
+
 String actionUrl(const char *route, const char *parameter, const String &value) {
     return String(route) + "?token=" + actionToken + "&amp;" + parameter + "=" + urlEncode(value);
 }
@@ -194,16 +295,46 @@ void showDirectory() {
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     server.send(200, "text/html; charset=utf-8", "");
     server.sendContent_P(PageStart);
+    server.sendContent("<p><a href=\"/wifi\">Wi-Fi settings</a></p>");
     const int slash = folder.lastIndexOf('/');
     if (folder != "/") {
         const String parent = slash > 0 ? folder.substring(0, slash) : String("/");
         server.sendContent("<p><a href=\"/?dir=" + urlEncode(parent) + "\">Up one folder</a></p>");
     }
     server.sendContent("<p><code>" + htmlEscape(folder) + "</code></p><section>");
-    server.sendContent("<form method=post enctype=\"multipart/form-data\" action=\"" +
-                       actionUrl("/upload", "dir", folder) +
-                       "\"><input aria-label=\"Choose file\" type=file name=file required> "
-                       "<button>Upload</button></form>");
+    server.sendContent("<form id=upload data-dir=\"" + urlEncode(folder) +
+                       "\" data-token=\"" + actionToken +
+                       "\"><input aria-label=\"Choose file\" type=file required> "
+                       "<button>Upload</button> <output aria-live=polite></output></form>");
+    server.sendContent_P(PSTR(R"HTML(<script>
+document.getElementById('upload').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.target;
+  const file = form.querySelector('input').files[0];
+  const button = form.querySelector('button');
+  const status = form.querySelector('output');
+  button.disabled = true;
+  status.textContent = 'Uploading…';
+  try {
+    const response = await fetch('/upload', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-MultiDrop-Token': form.dataset.token,
+        'X-MultiDrop-Dir': form.dataset.dir,
+        'X-MultiDrop-Name': encodeURIComponent(file.name)
+      },
+      body: file
+    });
+    if (!response.ok) throw new Error(await response.text());
+    location.reload();
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+</script>)HTML"));
     server.sendContent("<form method=post action=\"" + actionUrl("/mkdir", "dir", folder) +
                        "\"><input aria-label=\"Folder name\" name=name required maxlength=80 "
                        "placeholder=\"Folder name\"> <button>New folder</button></form></section>");
@@ -333,21 +464,45 @@ void discardUpload() {
     }
 }
 
-void uploadData() {
+int hexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+String decodeUploadHeader(const String &value) {
+    String decoded;
+    for (unsigned i = 0; i < value.length(); ++i) {
+        char c = value[i];
+        if (c == '%') {
+            if (i + 2 >= value.length()) return {};
+            const int high = hexDigit(value[++i]);
+            const int low = hexDigit(value[++i]);
+            if (high < 0 || low < 0) return {};
+            c = char(high * 16 + low);
+        }
+        if (!c || !decoded.concat(c)) return {};
+    }
+    return decoded;
+}
+
+void uploadData(const HTTPRaw &part) {
     StorageGuard lock(storageMutex());
-    const HTTPUpload &part = server.upload();
     switch (part.status) {
-        case UPLOAD_FILE_START: {
+        case RAW_START: {
             discardUpload();
             upload.complete = false;
             upload.error = 400;
-            if (!server.authenticate(User, accessCode) || server.arg("token") != actionToken) {
+            if (!server.authenticate(User, accessCode) ||
+                server.header("X-MultiDrop-Token") != actionToken) {
                 upload.error = 403;
                 return;
             }
-            upload.directory = server.arg("dir");
-            upload.destination = childPath(upload.directory, part.filename);
-            if (!safePath(upload.directory) || !safeName(part.filename) ||
+            upload.directory = decodeUploadHeader(server.header("X-MultiDrop-Dir"));
+            const String filename = decodeUploadHeader(server.header("X-MultiDrop-Name"));
+            upload.destination = childPath(upload.directory, filename);
+            if (!safePath(upload.directory) || !safeName(filename) ||
                 !safePath(upload.destination)) {
                 return;
             }
@@ -375,13 +530,13 @@ void uploadData() {
             upload.error = 0;
             return;
         }
-        case UPLOAD_FILE_WRITE:
+        case RAW_WRITE:
             if (!upload.error && upload.file.write(part.buf, part.currentSize) != part.currentSize) {
                 upload.error = 507;
                 discardUpload();
             }
             return;
-        case UPLOAD_FILE_END:
+        case RAW_END:
             if (!upload.error) {
                 upload.bytes = part.totalSize;
                 upload.complete = upload.file.fileSize() == upload.bytes && upload.file.sync();
@@ -391,7 +546,7 @@ void uploadData() {
                 }
             }
             return;
-        case UPLOAD_FILE_ABORTED:
+        case RAW_ABORTED:
             upload.error = 400;
             discardUpload();
             return;
@@ -402,7 +557,7 @@ void uploadData() {
 
 void finishUpload() {
     StorageGuard lock(storageMutex());
-    if (!allowChange()) {
+    if (!authenticated()) {
         discardUpload();
         return;
     }
@@ -421,8 +576,24 @@ void finishUpload() {
     upload.temporary = "";
     upload.complete = false;
     logRate("uploaded", upload.bytes, upload.started);
-    redirectTo(upload.directory);
+    server.send(201, "text/plain", "");
 }
+
+class FileUploadHandler : public RequestHandler {
+    bool canHandle(HTTPMethod method, String uri) override {
+        return method == HTTP_POST && uri == "/upload";
+    }
+    bool canRaw(String uri) override {
+        return uri == "/upload";
+    }
+    void raw(WebServer &, String, HTTPRaw &part) override {
+        uploadData(part);
+    }
+    bool handle(WebServer &, HTTPMethod, String) override {
+        finishUpload();
+        return true;
+    }
+};
 
 void makeDirectory() {
     StorageGuard lock(storageMutex());
@@ -470,11 +641,15 @@ void deleteItem() {
 bool startWlanFiles(FsVolume &files, FsBlockDevice &card, Print &log, bool usbNetwork) {
     volume = &files;
     serialLog = &log;
+    usbMode = usbNetwork;
     if (!volume->begin(&card, false, 1) && !volume->begin(&card, false, 0)) {
         return false;
     }
 
-    FsFile config = volume->open(ConfigPath, O_RDONLY);
+    if (!volume->exists(ConfigPath) && volume->exists(ConfigBackup)) {
+        volume->rename(ConfigBackup, ConfigPath);
+    }
+    FsFile config = volume->open(volume->exists(ConfigPath) ? ConfigPath : ConfigBackup, O_RDONLY);
     const bool valid = config && !config.isDir() &&
                        readLine(config, ssid, 35) && readLine(config, password, 64);
     if (config) {
@@ -500,9 +675,13 @@ bool startWlanFiles(FsVolume &files, FsBlockDevice &card, Print &log, bool usbNe
              static_cast<unsigned long>(tokenHigh), static_cast<unsigned long>(tokenLow));
     server.on("/", HTTP_GET, showDirectory);
     server.on("/download", HTTP_GET, downloadFile);
-    server.on("/upload", HTTP_POST, finishUpload, uploadData);
+    const char *uploadHeaders[] = {"X-MultiDrop-Token", "X-MultiDrop-Dir", "X-MultiDrop-Name"};
+    server.collectHeaders(uploadHeaders, 3);
+    server.addHandler(new FileUploadHandler());
     server.on("/mkdir", HTTP_POST, makeDirectory);
     server.on("/delete", HTTP_POST, deleteItem);
+    server.on("/wifi", HTTP_GET, showWlanSettings);
+    server.on("/wifi", HTTP_POST, saveWlanSettings);
     if (usbNetwork) {
         server.begin();
         if (xTaskCreate([](void *) {
@@ -531,15 +710,37 @@ void showUsbFileAccess() {
 }
 
 void resumeWlanFiles() {
-    if (ssid.isEmpty()) {
+    String networkName;
+    String key;
+    {
+        StorageGuard lock(storageMutex());
+        wlanPending = false;
+        networkName = ssid;
+        key = password;
+    }
+    if (networkName.isEmpty()) {
         return;
     }
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect();
     WiFi.setAutoReconnect(true);
-    WiFi.begin(ssid.c_str(), password.c_str());
-    showScreen(Screen::Wlan, "Connecting to router...");
+    WiFi.begin(networkName.c_str(), key.c_str());
+    if (!usbMode) {
+        showScreen(Screen::Wlan, "Connecting to router...");
+    }
     serialLog->println("WLAN: connecting to configured network");
+}
+
+void applyWlanSettings() {
+    {
+        StorageGuard lock(storageMutex());
+        if (!wlanPending) {
+            return;
+        }
+    }
+    resumeWlanFiles();
 }
 
 void pauseWlanFiles() {
@@ -554,6 +755,7 @@ void pauseWlanFiles() {
 }
 
 void pollWlanFiles() {
+    applyWlanSettings();
     if (WiFi.status() != WL_CONNECTED) {
         if (listening) {
             server.stop();
