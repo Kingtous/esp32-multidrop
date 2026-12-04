@@ -10,15 +10,22 @@ rem    flash.bat COM7       build, flash on COM7
 rem ============================================================
 
 rem Alternate launchers pass their PlatformIO environment as argument 2.
-set "FLASH_ENV=esp32-s3-geek"
+set "FLASH_ENV=esp32-s3-geek-airdrop"
+if /i "%~2"=="esp32-s3-geek" set "FLASH_ENV=esp32-s3-geek"
 if /i "%~2"=="esp32-s3-geek-wifi-only" set "FLASH_ENV=esp32-s3-geek-wifi-only"
 if /i "%~2"=="esp32-s3-geek-usb-network" set "FLASH_ENV=esp32-s3-geek-usb-network"
+if /i "%~2"=="esp32-s3-geek-airdrop" set "FLASH_ENV=esp32-s3-geek-airdrop"
 
 rem --- locate PlatformIO ---
 rem Prefer the standalone PlatformIO install: the pio from a conda/PATH
 rem environment can have a broken SCons (No module named SCons.Tool.FortranCommon).
 set "PIO="
-if exist "%USERPROFILE%\.platformio\penv\Scripts\pio.exe" (
+if /i "%FLASH_ENV%"=="esp32-s3-geek-airdrop" if exist "%USERPROFILE%\.platformio\airdrop-penv\Scripts\pio.exe" (
+    set "PIO=%USERPROFILE%\.platformio\airdrop-penv\Scripts\pio.exe"
+    set "PLATFORMIO_CORE_DIR=%USERPROFILE%\.platformio\airdrop-core"
+    set "PLATFORMIO_BUILD_DIR=%~dp0.pio\airdrop-build"
+)
+if not defined PIO if exist "%USERPROFILE%\.platformio\penv\Scripts\pio.exe" (
     set "PIO=%USERPROFILE%\.platformio\penv\Scripts\pio.exe"
 ) else (
     where pio >nul 2>nul
@@ -43,8 +50,7 @@ if errorlevel 1 (
 )
 
 rem --- port: explicit argument, or auto-detect the ROM download port ---
-rem The app-mode port is the USB CDC interface (MI_01); the ROM USB
-rem Serial/JTAG download port is the one without MI_01. Prefer it.
+rem Detect the ROM USB Serial/JTAG port, including composite Windows drivers.
 set "PORT="
 if not "%~1"=="" set "PORT=%~1"
 if defined PORT goto flash
@@ -56,7 +62,7 @@ echo       (Ctrl+C to abort)
 echo.
 
 :wait
-for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "$d=Get-CimInstance Win32_SerialPort -ErrorAction SilentlyContinue; foreach($x in $d){ if($x.PNPDeviceID -like '*VID_303A*PID_1001*' -and $x.PNPDeviceID -notlike '*MI_01*'){ if($x.DeviceID -match 'COM\d+'){ Write-Output $Matches[0]; break } } }"`) do set "PORT=%%P"
+for /f "usebackq delims=" %%P in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\find-download-port.ps1"`) do set "PORT=%%P"
 if defined PORT goto flash
 timeout /t 1 /nobreak >nul
 goto wait
@@ -76,5 +82,5 @@ echo.
 echo [OK] Firmware flashed.
 echo      Release BOOT, unplug and replug normally to start the app.
 echo.
-echo      Serial log:  "%PIO%" device monitor --port COM8 --baud 115200
+echo      Serial log:  "%PIO%" device monitor --baud 115200
 exit /b 0

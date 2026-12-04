@@ -15,10 +15,13 @@
 #include <esp_attr.h>
 #include <esp_system.h>
 #include <sdmmc_cmd.h>
+#ifdef MULTIDROP_NATIVE_AIRDROP
+#include "native_airdrop.h"
+#endif
 
 namespace {
 constexpr uint16_t SectorSize = 512;
-#ifndef MULTIDROP_USB_NCM
+#if !defined(MULTIDROP_USB_NCM) && !defined(MULTIDROP_NATIVE_AIRDROP)
 USBMSC disk;
 #endif
 USBCDC console;
@@ -51,6 +54,24 @@ public:
 CardBlocks storage;
 FsVolume wlanVolume;
 bool wlanMode;
+#if defined(MULTIDROP_USB_NCM) && !defined(MULTIDROP_NATIVE_AIRDROP)
+TaskHandle_t miShareWorker;
+std::atomic<bool> miShareBusy{false};
+
+void runMiShare(void *) {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (WiFi.getMode() != WIFI_OFF) {
+            WiFi.setAutoReconnect(false);
+            WiFi.disconnect(true);
+        }
+        receiveMiShare(console, wlanVolume);
+        resumeWlanFiles();
+        showUsbFileAccess();
+        miShareBusy.store(false);
+    }
+}
+#endif
 
 // TinyUSB may split a single sector across callbacks.
 int32_t CardBlocks::transfer(uint32_t lba, uint32_t offset, uint8_t *buffer,
@@ -132,6 +153,32 @@ const char *resetReasonName(esp_reset_reason_t reason) {
 }
 }
 
+#ifdef MULTIDROP_NATIVE_AIRDROP
+void setup() {
+    console.begin(115200);
+    USB.productName("MultiDrop AirDrop");
+    const esp_err_t status = initCard();
+    initDisplay();
+    const bool ncmReady = startUsbNetwork(console);
+    const bool usbReady = USB.begin();
+    wlanMode = status == ESP_OK && ncmReady && usbReady &&
+               startWlanFiles(wlanVolume, storage, console, true);
+    if (!wlanMode) {
+        showScreen(Screen::Error, status == ESP_OK ? "USB network failed" : "Cannot mount microSD");
+        return;
+    }
+    if (!startNativeAirDrop(console, wlanVolume)) {
+        console.println("AirDrop: receiver startup failed");
+    }
+}
+
+void loop() {
+    if (wlanMode) {
+        applyWlanSettings();
+    }
+    delay(100);
+}
+#else
 void setup() {
     console.begin(115200);
     bootReason = esp_reset_reason();
@@ -151,7 +198,13 @@ void setup() {
     if (!wlanMode) {
         showScreen(Screen::Error, usbNetwork ? "Cannot mount microSD" : "USB network failed");
     } else {
-        startMiShareDiscovery(console);
+        if (xTaskCreatePinnedToCore(runMiShare, "mishare", 16384, nullptr,
+                                    tskIDLE_PRIORITY + 1, &miShareWorker,
+                                    xPortGetCoreID()) == pdPASS) {
+            startMiShareDiscovery(console);
+        } else {
+            console.println("MiShare: cannot start receiver task");
+        }
     }
 #else
     wlanMode = cardStatus == ESP_OK && startWlanFiles(wlanVolume, storage, console);
@@ -209,18 +262,12 @@ void setup() {
 
 void loop() {
 #ifdef MULTIDROP_USB_NCM
-    if (wlanMode) {
+    if (wlanMode && !miShareBusy.load()) {
         applyWlanSettings();
-    }
-    if (wlanMode && pollMiShareDiscovery(console, false)) {
-        // Switch only the Wi-Fi interface; the USB HTTP task keeps serving the card.
-        if (WiFi.getMode() != WIFI_OFF) {
-            WiFi.setAutoReconnect(false);
-            WiFi.disconnect(true);
+        if (miShareWorker && pollMiShareDiscovery(console, false)) {
+            miShareBusy.store(true);
+            xTaskNotifyGive(miShareWorker);
         }
-        receiveMiShare(console, wlanVolume);
-        resumeWlanFiles();
-        showUsbFileAccess();
     }
     delay(20);
 #else
@@ -288,3 +335,4 @@ void loop() {
     delay(20);
 #endif
 }
+#endif

@@ -4,6 +4,7 @@
 #include "usb_network.h"
 
 #include <WebServer.h>
+#include <Preferences.h>
 #include <detail/RequestHandler.h>
 #include <WiFi.h>
 #include <esp_system.h>
@@ -12,6 +13,7 @@
 namespace {
 constexpr uint16_t Port = 80;
 constexpr char User[] = "tk";
+constexpr char DefaultAccessCode[] = "1234";
 constexpr char ConfigPath[] = "/WLAN.txt";
 constexpr char ConfigStage[] = "/.multidrop-upload-wlan-new";
 constexpr char ConfigBackup[] = "/.multidrop-upload-wlan-old";
@@ -24,6 +26,7 @@ String password;
 bool wlanPending;
 bool usbMode;
 char accessCode[9];
+bool accessCodeChanged;
 char actionToken[17];
 bool listening;
 IPAddress lastAddress;
@@ -174,6 +177,16 @@ void showWlanSettings() {
     if (!authenticated()) {
         return;
     }
+    server.sendHeader("Cache-Control", "no-store");
+    server.sendHeader("X-Frame-Options", "DENY");
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/html; charset=utf-8", "");
+    server.sendContent_P(PageStart);
+    server.sendContent("<p><a href=\"/\">Back to files</a></p>");
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    server.sendContent("<h2>AirDrop</h2><p>Wi-Fi is reserved for direct AirDrop reception. "
+                       "Use the USB network to manage files.</p>");
+#else
     String configured;
     bool pending;
     {
@@ -188,12 +201,7 @@ void showWlanSettings() {
                WiFi.SSID() == configured) {
         status = "Connected &middot; " + WiFi.localIP().toString();
     }
-    server.sendHeader("Cache-Control", "no-store");
-    server.sendHeader("X-Frame-Options", "DENY");
-    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-    server.send(200, "text/html; charset=utf-8", "");
-    server.sendContent_P(PageStart);
-    server.sendContent("<p><a href=\"/\">Back to files</a></p><h2>Wi-Fi settings</h2><p>" + status +
+    server.sendContent("<h2>Wi-Fi settings</h2><p>" + status +
                        "</p><section><form method=post action=\"/wifi\">"
                        "<input type=hidden name=token value=\"" + actionToken +
                        "\"><p><label>Network name <input name=ssid required maxlength=32 value=\"" +
@@ -201,8 +209,43 @@ void showWlanSettings() {
                        "<p><label>Password <input type=password name=password maxlength=64 "
                        "autocomplete=new-password></label></p>"
                        "<p>Enter the password again when saving. Leave it empty for an open network.</p>"
-                       "<button>Save and connect</button></form></section></main></html>");
+                       "<button>Save and connect</button></form></section>");
+#endif
+    server.sendContent(String("<h2>Web access code</h2><section><form method=post action=\"/access-code\">"
+                       "<input type=hidden name=token value=\"") + actionToken +
+                       "\"><label>New code <input name=code type=password inputmode=numeric "
+                       "pattern=\"[0-9]{4,8}\" minlength=4 maxlength=8 required "
+                       "autocomplete=new-password></label> <button>Change code</button>"
+                       "<p>Use 4 to 8 digits. Sign in again after saving.</p></form></section></main></html>");
     server.sendContent("");
+}
+
+bool validAccessCode(const String &code) {
+    return code.length() >= 4 && code.length() <= 8 &&
+           strspn(code.c_str(), "0123456789") == code.length();
+}
+
+void saveAccessCode() {
+    if (!allowChange()) {
+        return;
+    }
+    const String code = server.arg("code");
+    if (!validAccessCode(code)) {
+        server.send(400, "text/plain", "Access code must contain 4 to 8 digits");
+        return;
+    }
+    Preferences preferences;
+    if (!preferences.begin("multidrop", false) || preferences.putString("web-code", code) != code.length()) {
+        server.send(500, "text/plain", "Could not save the access code");
+        return;
+    }
+    {
+        StorageGuard lock(storageMutex());
+        strlcpy(accessCode, code.c_str(), sizeof(accessCode));
+        accessCodeChanged = true;
+    }
+    server.sendHeader("Location", "/wifi");
+    server.send(303, "text/plain", "");
 }
 
 bool validCredentialLine(const String &value) {
@@ -580,16 +623,32 @@ void finishUpload() {
 }
 
 class FileUploadHandler : public RequestHandler {
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    bool canHandle(WebServer &, HTTPMethod method, const String &uri) override {
+#else
     bool canHandle(HTTPMethod method, String uri) override {
+#endif
         return method == HTTP_POST && uri == "/upload";
     }
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    bool canRaw(WebServer &, const String &uri) override {
+#else
     bool canRaw(String uri) override {
+#endif
         return uri == "/upload";
     }
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    void raw(WebServer &, const String &, HTTPRaw &part) override {
+#else
     void raw(WebServer &, String, HTTPRaw &part) override {
+#endif
         uploadData(part);
     }
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    bool handle(WebServer &, HTTPMethod, const String &) override {
+#else
     bool handle(WebServer &, HTTPMethod, String) override {
+#endif
         finishUpload();
         return true;
     }
@@ -667,8 +726,13 @@ bool startWlanFiles(FsVolume &files, FsBlockDevice &card, Print &log, bool usbNe
         }
     }
 
-    snprintf(accessCode, sizeof(accessCode), "%08lu",
-             static_cast<unsigned long>(esp_random() % 100000000));
+    {
+        Preferences preferences;
+        const String saved = preferences.begin("multidrop", true)
+                                 ? preferences.getString("web-code") : String();
+        strlcpy(accessCode, validAccessCode(saved) ? saved.c_str() : DefaultAccessCode,
+                sizeof(accessCode));
+    }
     const uint32_t tokenHigh = esp_random();
     const uint32_t tokenLow = esp_random();
     snprintf(actionToken, sizeof(actionToken), "%08lx%08lx",
@@ -681,7 +745,10 @@ bool startWlanFiles(FsVolume &files, FsBlockDevice &card, Print &log, bool usbNe
     server.on("/mkdir", HTTP_POST, makeDirectory);
     server.on("/delete", HTTP_POST, deleteItem);
     server.on("/wifi", HTTP_GET, showWlanSettings);
+#ifndef MULTIDROP_NATIVE_AIRDROP
     server.on("/wifi", HTTP_POST, saveWlanSettings);
+#endif
+    server.on("/access-code", HTTP_POST, saveAccessCode);
     if (usbNetwork) {
         server.begin();
         if (xTaskCreate([](void *) {
@@ -696,17 +763,25 @@ bool startWlanFiles(FsVolume &files, FsBlockDevice &card, Print &log, bool usbNe
         }
         showUsbFileAccess();
     }
+#ifndef MULTIDROP_NATIVE_AIRDROP
     if (!ssid.isEmpty()) {
         resumeWlanFiles();
         if (usbNetwork) {
             showUsbFileAccess();
         }
     }
+#endif
     return true;
 }
 
 void showUsbFileAccess() {
-    showWlanAccess(UsbNetworkAddress, Port, accessCode);
+    char code[sizeof(accessCode)];
+    {
+        StorageGuard lock(storageMutex());
+        memcpy(code, accessCode, sizeof(code));
+        accessCodeChanged = false;
+    }
+    showWlanAccess(UsbNetworkAddress, Port, code);
 }
 
 void resumeWlanFiles() {
@@ -734,13 +809,24 @@ void resumeWlanFiles() {
 }
 
 void applyWlanSettings() {
+    bool reconnect;
+    bool refreshCode;
     {
         StorageGuard lock(storageMutex());
-        if (!wlanPending) {
-            return;
+        reconnect = wlanPending;
+        refreshCode = accessCodeChanged;
+        accessCodeChanged = false;
+    }
+    if (reconnect) {
+        resumeWlanFiles();
+    }
+    if (refreshCode) {
+        if (usbMode) {
+            showUsbFileAccess();
+        } else if (listening) {
+            showWlanAccess(lastAddress.toString().c_str(), Port, accessCode);
         }
     }
-    resumeWlanFiles();
 }
 
 void pauseWlanFiles() {

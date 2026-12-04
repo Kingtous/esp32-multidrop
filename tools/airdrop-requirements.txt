@@ -1,0 +1,4 @@
+opendrop==0.13.0
+libarchive-c==5.3
+# OpenDrop 0.13 imports pkg_resources.
+setuptools==80.9.0

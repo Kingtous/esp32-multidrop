@@ -8,6 +8,8 @@
 #include <mbedtls/md5.h>
 #include <ctype.h>
 #include <algorithm>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
 
 namespace {
 class Metadata : public Stream {
@@ -251,14 +253,87 @@ private:
     NetworkTiming fileTiming;
 };
 
-// Only the active MiShare receiver owns this buffer and the microSD file system.
+class ProgressReporter {
+public:
+    ProgressReporter(PhoneApi &api, const JsonDocument &initial, uint64_t total)
+        : api(api), report(initial), lastReport(millis()) {
+        report["data"]["code"] = 4;
+        report["data"]["total"] = total;
+        latest = xQueueCreate(1, sizeof(uint64_t));
+        finished = xSemaphoreCreateBinary();
+        if (latest && finished) {
+            const uint64_t zero = 0;
+            xQueueOverwrite(latest, &zero);
+            xTaskCreatePinnedToCore(run, "mishare-report", 8192, this,
+                                    tskIDLE_PRIORITY + 1, &task, 1 - xPortGetCoreID());
+        }
+    }
+
+    ~ProgressReporter() {
+        stop();
+        if (latest) {
+            vQueueDelete(latest);
+        }
+        if (finished) {
+            vSemaphoreDelete(finished);
+        }
+    }
+
+    void update(uint64_t bytes) {
+        if (task) {
+            xQueueOverwrite(latest, &bytes);
+        } else if (millis() - lastReport >= ProgressReportIntervalMs) {
+            send(bytes);
+        }
+    }
+
+    void stop() {
+        if (task) {
+            xTaskNotifyGive(task);
+            xSemaphoreTake(finished, portMAX_DELAY);
+            task = nullptr;
+        }
+    }
+
+    uint32_t elapsedMs() const { return reportMs; }
+    bool asynchronous() const { return task != nullptr; }
+
+private:
+    static void run(void *context) {
+        auto &self = *static_cast<ProgressReporter *>(context);
+        // Refresh the sender's idle timer even if no body bytes arrived recently.
+        while (!ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ProgressReportIntervalMs))) {
+            uint64_t bytes = 0;
+            xQueuePeek(self.latest, &bytes, 0);
+            self.send(bytes);
+        }
+        xSemaphoreGive(self.finished);
+        vTaskDelete(nullptr);
+    }
+
+    void send(uint64_t bytes) {
+        report["data"]["cur"] = bytes;
+        lastReport = millis();
+        api.postProgress(report);
+        reportMs += millis() - lastReport;
+    }
+
+    PhoneApi &api;
+    JsonDocument report;
+    QueueHandle_t latest = nullptr;
+    SemaphoreHandle_t finished = nullptr;
+    TaskHandle_t task = nullptr;
+    uint32_t lastReport;
+    uint32_t reportMs = 0;
+};
+
+// Only the active MiShare receiver owns this buffer.
 uint8_t downloadBuffer[4096];
 
 class Download : public Stream {
 public:
-    Download(Print &log, PhoneApi &api, JsonDocument &report, FsFile &file, uint64_t expected)
-        : log(log), api(api), report(report), file(file), expected(expected),
-          lastReport(millis()) {
+    Download(Print &log, ProgressReporter &progress, FsFile &file, uint64_t expected)
+        : log(log), progress(progress), file(file), expected(expected) {
         mbedtls_md5_init(&md5);
         mbedtls_md5_starts_ret(&md5);
     }
@@ -291,16 +366,7 @@ public:
         const uint32_t screenStarted = micros();
         showReceiveProgress(received, expected);
         screenUs += micros() - screenStarted;
-        if (millis() - lastReport >= ProgressReportIntervalMs) {
-            // Each request refreshes the phone sender's ten-second idle timer.
-            report["data"]["code"] = 4;
-            report["data"]["cur"] = received;
-            report["data"]["total"] = expected;
-            const uint32_t started = millis();
-            api.postProgress(report);
-            reportMs += millis() - started;
-            lastReport = started;
-        }
+        progress.update(received);
         return size;
     }
     int available() override { return 0; }
@@ -310,7 +376,6 @@ public:
 
     uint64_t receivedBytes() const { return received; }
     uint32_t cardWriteMs() const { return (writeMicros + 500) / 1000; }
-    uint32_t progressReportMs() const { return reportMs; }
     uint32_t hashMs() const { return (hashUs + 500) / 1000; }
     uint32_t screenMs() const { return (screenUs + 500) / 1000; }
 
@@ -363,18 +428,15 @@ private:
     }
 
     Print &log;
-    PhoneApi &api;
-    JsonDocument &report;
+    ProgressReporter &progress;
     FsFile &file;
     uint64_t expected;
     uint64_t received = 0;
     uint64_t persisted = 0;
     size_t buffered = 0;
-    uint32_t lastReport;
     uint64_t writeMicros = 0;
     uint64_t hashUs = 0;
     uint64_t screenUs = 0;
-    uint32_t reportMs = 0;
     bool failed = false;
     mbedtls_md5_context md5;
 };
@@ -418,9 +480,12 @@ bool saveFile(Print &log, PhoneApi &api, FsVolume &volume, JsonObjectConst info)
     char digest[33];
     showScreen(Screen::Receive, name.substring(0, 33).c_str());
     showReceiveProgress(0, size);
-    Download download(log, api, report, file, size);
+    ProgressReporter progress(api, report, size);
+    const bool asynchronous = progress.asynchronous();
+    Download download(log, progress, file, size);
     const uint32_t started = millis();
     const auto result = api.get("file", download, id, &size);
+    progress.stop();
     log.printf("MiShare: received %llu/%llu file bytes\r\n",
                static_cast<unsigned long long>(download.receivedBytes()),
                static_cast<unsigned long long>(size));
@@ -440,10 +505,11 @@ bool saveFile(Print &log, PhoneApi &api, FsVolume &volume, JsonObjectConst info)
     report["data"]["code"] = 4;
     const uint32_t elapsed = std::max<uint32_t>(1, millis() - started);
     const auto &network = api.timing();
-    log.printf("MiShare: file timing GET headers %lu ms, microSD %lu ms, progress HTTPS %lu ms, screen %lu ms, MD5 %lu ms\r\n",
+    log.printf("MiShare: file timing GET headers %lu ms, microSD %lu ms, progress HTTPS %lu ms (%s), screen %lu ms, MD5 %lu ms\r\n",
                static_cast<unsigned long>(network.headersMs),
                static_cast<unsigned long>(download.cardWriteMs()),
-               static_cast<unsigned long>(download.progressReportMs()),
+               static_cast<unsigned long>(progress.elapsedMs()),
+               asynchronous ? "parallel" : "inline",
                static_cast<unsigned long>(download.screenMs()),
                static_cast<unsigned long>(download.hashMs()));
     if (network.measuredBody) {

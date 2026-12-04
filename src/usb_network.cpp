@@ -2,7 +2,11 @@
 
 #include "usb_network.h"
 
+#ifdef MULTIDROP_NATIVE_AIRDROP
+#define CONFIG_TINYUSB_NCM_ENABLED 1
+#else
 #define CFG_TUD_NCM 1
+#endif
 #include <USB.h>
 #include <esp32-hal-tinyusb.h>
 #include <esp_mac.h>
@@ -95,11 +99,33 @@ bool completeTransfer(uint8_t port, uint8_t endpoint, xfer_result_t result, uint
     return handled;
 }
 
+#ifdef MULTIDROP_NATIVE_AIRDROP
+bool controlNetwork(uint8_t port, uint8_t stage, const tusb_control_request_t *request) {
+    const bool handled = netd_control_xfer_cb(port, stage, request);
+    if (handled && stage == CONTROL_STAGE_SETUP &&
+        request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD &&
+        request->bRequest == TUSB_REQ_SET_INTERFACE) {
+        const bool up = request->wValue == 1;
+        linkUp.store(up);
+        tud_network_link_state(port, up);
+        if (!up) {
+            clearTransmit();
+        }
+    }
+    return handled;
+}
+#endif
+
 const usbd_class_driver_t networkDriver = {
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    "NCM", netd_init, netd_deinit, resetNetwork, openNetwork, controlNetwork,
+    completeTransfer, nullptr, nullptr,
+#else
 #if CFG_TUSB_DEBUG >= CFG_TUD_LOG_LEVEL
     "NCM",
 #endif
     netd_init, resetNetwork, openNetwork, netd_control_xfer_cb, completeTransfer, nullptr,
+#endif
 };
 
 uint16_t networkDescriptor(uint8_t *destination, uint8_t *itf) {

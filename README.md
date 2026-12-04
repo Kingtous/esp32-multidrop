@@ -35,7 +35,7 @@
 
 ## WLAN 文件管理器
 
-在 TF 卡根目录创建 WLAN.txt，使用 UTF-8。第一行是 2.4 GHz Wi-Fi 网络名，第二行是密码。重新上电后，固件读取配置，连接路由器，打开端口 80 的网页文件管理器。屏幕显示 IP 和端口。浏览器用用户名 tk 和屏幕上的随机访问码登录。HTTP 未加密，适合受信任的局域网。
+在 TF 卡根目录创建 WLAN.txt，使用 UTF-8。第一行是 2.4 GHz Wi-Fi 网络名，第二行是密码。重新上电后，固件读取配置，连接路由器，打开端口 80 的网页文件管理器。屏幕显示 IP 和端口。浏览器用用户名 `tk` 和访问码登录，默认访问码为 `1234`。可在 **Wi-Fi settings → Web access code** 改成 4 到 8 位数字，重启后继续有效。HTTP 未加密，适合受信任的局域网。
 
 网页支持浏览目录、上传、下载、新建目录和删除。上传使用临时文件，完成后才改成正式文件名。已有同名文件时保留原文件。WLAN.txt 不通过网页列出或下载。
 
@@ -50,3 +50,30 @@ WLAN 模式由固件挂载 TF 卡。收到小米互传请求时，网页服务�
 ## USB 网卡模式
 
 用 flash-usb-network.bat 烧录 esp32-s3-geek-usb-network。Windows 11 通过 USB CDC-NCM 自动获取地址，浏览器打开 http://192.168.77.1，使用用户名 tk 和屏幕访问码。USB 接口的 DHCP 不发布默认网关，电脑继续走原来的网络上网。USB 网页无需 WLAN.txt。TF 卡上的 WLAN.txt 可选，存在时板子也连接局域网。MiShare 切换手机热点期间，USB 网页在独立任务中继续提供文件访问。TF 卡始终由固件挂载，文件系统操作按短临界区串行；上传和无线接收使用临时文件，完成后才公布文件名。
+
+## iPhone 单向 AirDrop 接收
+
+### ESP32-S3 单板接收
+
+`flash.bat` 默认烧录 USB 网卡 + 原生 AirDrop 接收版。该版本使用 Arduino-ESP32 3.3.8 和 [ESP32Drop](https://github.com/s-iwaki-d/ESP32Drop) 的 0BSD 源码（版本 `92bdc1221924ca522f3ccbebbd9353612ce5b2d7`）。开机后，ESP32-S3 用 2.4 GHz 信道 6 建立 AWDL，iPhone 在分享菜单中选择 **MultiDrop**。后台接收任务逐段解压并写入 TF 卡临时文件，收到完整归档并同步到卡后才公布 `/AirDrop` 下的文件，并向 iPhone 确认。接收缓冲大小固定，文件大小受发送端格式和 TF 文件系统可用空间约束。每批最多保存 256 个普通文件。
+
+AWDL 独占板子的 Wi-Fi 射频。电脑通过 USB 网卡访问 `http://192.168.77.1` 管理文件，默认登录为 `tk` / `1234`。AirDrop 和网页访问共用 TF 文件系统锁。要切回 MiShare 和普通 WLAN，使用 `flash-usb-network.bat`。
+
+### Linux OWL 桥接
+
+Linux 主机运行 OWL 和 OpenDrop 接收桥。OWL 负责 AWDL，桥接程序先把完整文件暂存到主机，再通过 ESP32 的 HTTP 上传接口转存到 TF 卡根目录。iPhone 显示发送完成时，文件已经进入 Linux 暂存目录。桥接程序会在成功写入 TF 卡后打印 `Saved to MultiDrop`，失败时保留文件供重试。
+
+1. 在 Linux 上准备支持 active monitor mode 和 frame injection 的专用 Wi-Fi 网卡，按 [OWL 上游说明](https://github.com/seemoo-lab/owl) 启动 OWL，确认 `ip -6 addr show dev awdl0` 有链路本地 IPv6 地址。
+2. 让 Linux 主机通过 USB CDC-NCM 或板子所在的 WLAN 访问 MultiDrop。先确认能打开板子的 `/wifi` 页面。桥接程序需要 Python 3.11+、OpenDrop 及其系统依赖，安装方法见 [OpenDrop 上游说明](https://github.com/seemoo-lab/opendrop)。
+3. 在 Linux 终端运行下面的命令，输入板子当前的访问码。iPhone 从分享菜单打开 AirDrop，选择 **MultiDrop**。桥接版沿用 OpenDrop 的发现和接受逻辑，以自有设备发送普通文件为验证目标。
+
+```bash
+python3 -m venv ~/.venvs/multidrop-airdrop
+~/.venvs/multidrop-airdrop/bin/python -m pip install -r tools/airdrop-requirements.txt
+read -rsp 'MultiDrop code: ' MULTIDROP_CODE
+export MULTIDROP_CODE
+~/.venvs/multidrop-airdrop/bin/python tools/airdrop_bridge.py --interface awdl0 --board http://192.168.77.1
+unset MULTIDROP_CODE
+```
+
+路由器连接时把 `--board` 换成板子的 WLAN 地址。桥接程序以普通用户运行。收到的文件带 `AirDrop-` 前缀，暂存默认在 `~/.local/state/multidrop-airdrop`。网页访问码修改后，用新访问码重启桥接程序，已进入暂存的文件会继续上传。
