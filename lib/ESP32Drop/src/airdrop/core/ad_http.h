@@ -206,6 +206,10 @@ struct HttpSink {
   void (*progress)(struct HttpSink *s);
   uint32_t read_slice;   /* zero preserves whole-chunk reads */
   bool skip_dvzip_probe; /* raw or gzip streams complete at the HTTP boundary */
+  /* Body bytes appended so far, INCLUDING those a consuming progress hook has already
+     removed from the buffer. `len` is only what is still resident, so it cannot answer
+     "how far in are we" -- and that is the one question a progress display asks. */
+  uint32_t in_total;
 };
 
 enum {
@@ -266,7 +270,8 @@ static int http_recv_chunked(struct HttpRdr *r, struct HttpSink *sink,
         if (!sink->grow || !sink->grow(sink, sink->len + piece)) return HTTP_RECV_OVERFLOW;
       }
       int got = hr_read(r, sink->buf + sink->len, (int)piece);
-      if (got > 0) { sink->len += (uint32_t)got; if (sink->progress) sink->progress(sink); }
+      if (got > 0) { sink->len += (uint32_t)got; sink->in_total += (uint32_t)got;
+                     if (sink->progress) sink->progress(sink); }
       if (got < (int)piece) return r->poisoned ? HTTP_RECV_POISONED : HTTP_RECV_TRUNCATED;
       csz -= piece;
     }

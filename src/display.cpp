@@ -163,6 +163,35 @@ void showReceiveProgress(uint64_t received, uint64_t expected) {
     drawMeter(text, percent * 210 / 100);
 }
 
+/* The AirDrop transfer screen. Two shapes, because the sender may not declare a size:
+   with a total, a real percentage; without one, a sliding block that says "moving"
+   without pretending to know how far. Both show the byte count either way, which is the
+   number that never lies. */
+void showAirDropProgress(uint32_t received, uint32_t total) {
+    if (current != Screen::Receive) {
+        showScreen(Screen::Receive, "AirDrop");   /* sets current and forces a repaint */
+    }
+    if (millis() - lastRefresh < 150) {
+        return;
+    }
+    lastRefresh = millis();
+    char text[35];
+    int pixels;
+    if (total > 0) {
+        unsigned percent = received >= total ? 100 : unsigned(uint64_t(received) * 100 / total);
+        snprintf(text, sizeof(text), "%u%%  %lu / %lu KiB", percent,
+                 static_cast<unsigned long>(received / 1024),
+                 static_cast<unsigned long>(total / 1024));
+        pixels = int(percent) * 210 / 100;
+    } else {
+        snprintf(text, sizeof(text), "Receiving  %lu KiB",
+                 static_cast<unsigned long>(received / 1024));
+        /* 30 px block, one step per 3 KiB, wrapping. */
+        pixels = 30 + int((received / 3072) % 6) * 30;
+    }
+    drawMeter(text, pixels);
+}
+
 void showWlanAccess(const char *address, uint16_t port, const char *code) {
     char url[36];
     snprintf(url, sizeof(url), "http://%s:%u", address, unsigned(port));

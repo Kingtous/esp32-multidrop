@@ -411,6 +411,72 @@ static void ad_respond(const uint8_t querier[6]) {
   if (awdl_tx_ip6_now(querier, frame, (size_t)n) == 0) g_resp_tx++; else g_resp_err++;
 }
 
+/* WHAT THE QUERIER ASKED, IN WORDS.
+ *
+ * "MDNS qr=0 ... len=37" records a length and nothing else, and a length cannot answer
+ * the question this project keeps having to ask: was the reply owed to a PTR browse, to
+ * an SRV/TXT/AAAA resolution of our own instance, or to something we do not hold at all
+ * -- and did the querier want it unicast (QU: class bit 15) or multicast (QM)? Those
+ * decide different things: a PTR browse means the peer is DISCOVERING us, while a
+ * resolution of our own instance means it already has us and is about to connect.
+ *
+ * It has to be cheap, because it runs on the frame task, and it has to work with payload
+ * capture compiled OUT -- DUMP_MAX=0 is the shipping configuration, and capture at 1500
+ * bytes a slot costs 6.4 KB of internal DRAM, which this library has already measured as
+ * enough to stop mbedtls_ctr_drbg_seed and make the badge silently undiscoverable. One
+ * bounded snprintf per query, no allocation, and every read is bounded by dns_len.
+ */
+static bool ad_diag_stage(const char *line, int n);   /* its ring is further down */
+
+static int dns_name_to_text(const uint8_t *m, int mlen, int p, char *out, int cap) {
+  int k = 0, jumps = 0;
+  while (p >= 0 && p < mlen) {
+    uint8_t l = m[p];
+    if (l == 0) break;
+    if ((l & 0xc0) == 0xc0) {                  /* compression: follow, but not for ever */
+      if (p + 2 > mlen || ++jumps > 4) break;
+      p = (int)(((l & 0x3f) << 8) | m[p + 1]);
+      continue;
+    }
+    if (l & 0xc0) break;                       /* reserved label type */
+    if (p + 1 + l > mlen) break;
+    if (k && k < cap - 1) out[k++] = '.';
+    for (int i = 0; i < l && k < cap - 1; i++) {
+      uint8_t c = m[p + 1 + i];
+      out[k++] = (c >= 32 && c < 127) ? (char)c : '?';
+    }
+    p += 1 + l;
+  }
+  out[k] = 0;
+  return k;
+}
+
+static void mdns_log_questions(const uint8_t *dns, int dns_len) {
+  if (dns_len < 12) return;
+  int qd = (dns[4] << 8) | dns[5];
+  if (qd <= 0 || qd > 8) return;               /* nothing to walk, or not ours to print */
+  char line[192];
+  int k = snprintf(line, sizeof line, "MDNSQ n=%d", qd);
+  int p = 12;
+  for (int i = 0; i < qd && k > 0 && k < (int)sizeof line - 40; i++) {
+    const int name = p;
+    p = ad_dns_name_skip(dns, dns_len, p);
+    if (p < 0 || p + 4 > dns_len) { k += snprintf(line + k, sizeof line - k, " <malformed>");
+                                   break; }
+    uint16_t t = (uint16_t)((dns[p] << 8) | dns[p + 1]);
+    uint16_t c = (uint16_t)((dns[p + 2] << 8) | dns[p + 3]);
+    p += 4;
+    char nm[72];
+    dns_name_to_text(dns, dns_len, name, nm, sizeof nm);
+    k += snprintf(line + k, sizeof line - k, " [%s %s t=%u%s]", nm,
+                  (c & 0x8000) ? "QU" : "QM", (unsigned)t,
+                  (c & 0x7fff) ? "" : " c=0");
+    if (k < 0) break;
+  }
+  if (k > (int)sizeof line - 1) k = (int)sizeof line - 1;
+  if (k > 0) ad_diag_stage(line, k);
+}
+
 /* THE RX TAP. Runs on the AWDL frame task. Invariant: no Serial, no lwIP, no blocking --
  * awdl_diag_stage() and awdl_tx_ip6_now() are the only legal side effects.
  *
@@ -482,6 +548,7 @@ static void ad_rx_tap(void *, const uint8_t src[6], const uint8_t *ip6, size_t i
                    is_query ? 0 : 1, src[0], src[1], src[2], src[3], src[4],
                    src[5], dns_len, ka_dec);
           awdl_diag_stage(hdr, dns, dns_len);   // DUMP_MAX clamps; see stage_dump
+          if (is_query) mdns_log_questions(dns, dns_len);
         }
       }
   } else if (nh == 6) {
@@ -621,6 +688,7 @@ static uint32_t g_ask_ms = 0;         // when we last answered /Ask (the /Upload
 static volatile uint32_t g_rx_touch_ms = 0;
 static volatile bool     g_rx_active   = false;   // transfer in progress: "Receiving" UI
 static volatile uint32_t g_rx_bytes    = 0;       // compressed bytes received so far
+static volatile uint32_t g_rx_total    = 0;       // sender's TotalBytes, 0 if it said nothing
 // A finished transfer is a cpio ARCHIVE, not an image. The TLS task publishes the whole
 // decoded block and does no parsing; ad_poll() walks it on the caller's task and hands over
 // every regular file it holds. Parsing on the consumer side is deliberate: the walk is
@@ -1600,6 +1668,17 @@ bool emit_archive_record(void *context, const AdDvzipRec *record, const uint8_t 
 
 void push_archive(HttpSink *sink) {
   auto &stream = *static_cast<ArchiveStream *>(sink->ctx);
+  /* PUBLISH PROGRESS FROM THE SINK PATH. This used to be the accumulate path's job alone
+     (g_rx_bytes = body_total), and the streaming sink -- the one a sketch with an archive
+     handler actually uses -- never moved either counter. The consequence was not cosmetic:
+     ad_stats_read() reports rx_active as "g_rx_active AND touched recently", and with
+     g_rx_touch_ms never touched it reads false for the whole transfer, so a badge that was
+     receiving said nothing at all. in_total, not len: the consuming hook removes records as
+     it decodes them, so len is the residue and in_total is the position. */
+  g_rx_bytes = sink->in_total;
+  /* Same clock ad_stats_read() compares against; millis() happens to be derived from it
+     on this core, and a freshness test is not the place to rely on that. */
+  g_rx_touch_ms = (uint32_t)(esp_timer_get_time() / 1000);
   if (!stream.determined && sink->len >= 10) {
     stream.raw = memcmp(sink->buf, "07070", 5) == 0;
     stream.gzip = sink->buf[0] == 0x1f && sink->buf[1] == 0x8b;
@@ -1607,6 +1686,24 @@ void push_archive(HttpSink *sink) {
     stream.determined = true;
     if (!stream.raw && !stream.gzip && !ad_dvzip_looks_like(sink->buf, sink->len)) {
       stream.status = 415;
+    }
+    { /* WHAT THE BODY STARTS WITH, exactly once per upload. "415 Unsupported Media Type"
+         says the door was shut and not what knocked: a DvZip body whose first record is
+         stored, a bare cpio, a gzip, or a shape nobody has seen before all read the same
+         from the outside. Sixteen bytes and the first record header, parsed -- the header
+         is what tells a flagged (stored) record from a deflated one. */
+      uint8_t head[16] = {0};
+      const uint32_t have = sink->len < 16 ? sink->len : 16;
+      memcpy(head, sink->buf, have);
+      const uint32_t first = ((uint32_t)head[0] << 24) | ((uint32_t)head[1] << 16) |
+                             ((uint32_t)head[2] << 8) | (uint32_t)head[3];
+      EV("upload_head len=%lu hdr=%08lx stored=%u b="
+         "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x -> %s",
+         (unsigned long)sink->len, (unsigned long)first,
+         (unsigned)ad_dvzip_is_flagged(first),
+         head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+         head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+         stream.raw ? "raw-cpio" : stream.gzip ? "gzip" : stream.status ? "415" : "dvzip");
     }
   }
   if (stream.determined && !stream.status) {
@@ -1632,6 +1729,8 @@ void receive_archive(HttpServe *server, bool chunked, int length) {
   auto *reader = server->r;
   auto *ssl = static_cast<mbedtls_ssl_context *>(reader->ctx);
   g_rx_active = true;
+  g_rx_bytes = 0;
+  g_rx_touch_ms = (uint32_t)(esp_timer_get_time() / 1000);
   uint8_t *buffer = static_cast<uint8_t *>(heap_caps_malloc(StreamResidue + DecodeCapacity,
                                                           MALLOC_CAP_SPIRAM));
   int status = buffer ? archive_sink->begin() : 507;
@@ -1700,6 +1799,9 @@ void receive_archive(HttpServe *server, bool chunked, int length) {
 }
 
 static void sv_upload(struct HttpServe *s, bool chunked, int clen) {
+  /* The denominator, taken once per /Upload and before either pipeline starts. Both of
+     them publish g_rx_bytes; only the request headers know what it is a fraction OF. */
+  g_rx_total = s->total_bytes > 0 ? (uint32_t)s->total_bytes : 0;
   if (archive_sink) receive_archive(s, chunked, clen);
   else rx_upload(s->r, chunked, clen);
 }
@@ -1708,6 +1810,16 @@ static void sv_upload(struct HttpServe *s, bool chunked, int clen) {
    at the drain in ad_serve.h. */
 static int g_listen_fd = -1;
 static volatile int g_listener_errno = 0;
+/* Stop request / acknowledgement between ad_end() and tcp_listen_task. The task deletes
+   itself, so the acknowledgement is the only way the caller can know the 32 KB stack and
+   the descriptors are gone before it frees the netif underneath them. */
+static volatile bool g_ad_stop = false;
+static volatile bool g_ad_stopped = false;
+/* Whether a listener task exists at all. Checked instead of inferring it from g_listen_fd:
+   between task creation and the first bind() the descriptor is -1, and a teardown that
+   read that as "never started" would leave a task running on a netif about to be
+   destroyed. */
+static volatile bool g_ad_task = false;
 static bool sv_peer_waiting(struct HttpServe *) {
   if (g_listen_fd < 0) return false;
   fd_set rf; FD_ZERO(&rf); FD_SET(g_listen_fd, &rf);
@@ -1817,6 +1929,20 @@ static void tcp_listen_task(void *) {
   for (int i = 0; i < MAXC; i++) conn[i] = -1;
   int active = -1; uint32_t t_data = 0, t_hs0 = 0;
   for (;;) {
+    /* THE ONE WAY OUT. ad_end() sets this and shuts the listening socket down, which
+     * wakes the select() below with an error; this branch is checked on every pass so a
+     * shutdown that landed while the task was between selects is not missed.
+     *
+     * Everything the task owns is closed here, in the task, because these are lwIP
+     * descriptors bound to a netif that ad_end() is about to destroy -- closing them
+     * from another task after the netif is gone is how a descriptor is freed twice. */
+    if (g_ad_stop) {
+      if (ls >= 0) { close(ls); ls = -1; g_listen_fd = -1; }
+      for (int i = 0; i < MAXC; i++) if (conn[i] >= 0) { close(conn[i]); conn[i] = -1; }
+      g_ad_stopped = true;
+      g_listen_fd = -1;
+      vTaskDelete(nullptr);
+    }
 #ifdef AD_DIAG_DETAIL
     { uint32_t hw = (uint32_t)uxTaskGetStackHighWaterMark(nullptr);
       if (hw < g_ls_stack_min) g_ls_stack_min = hw; }
@@ -2085,9 +2211,55 @@ int ad_begin(const char *name, uint32_t max_receive) {
   /* No announce callback is registered -- there is no periodic multicast announcement, for
      the reasons set out in the note above ad_respond(). The hook itself stays available. */
   /* 32 KB: mbedTLS handshake state is on this stack, and CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC
-   * means it cannot be moved to PSRAM. Priority 2 round-robins with the AWDL cadence. */
-  return xTaskCreatePinnedToCore(tcp_listen_task, "tcp_listen", 32768, nullptr, 2,
-                                 nullptr, 1) == pdPASS ? 0 : -1;
+   * means it cannot be moved to PSRAM.
+   *
+   * CORE 0, PRIORITY 2. It was core 1, where it round-robined with awdl_cad (priority 2)
+   * and stood in front of awdl_proc (priority 3) for the length of every handshake and
+   * every SD write. The frame path is the one thing on this part that cannot be delayed:
+   * a slot missed is a frame the peer never hears. mbedTLS and the filesystem are happy
+   * anywhere, so they go on the core that has room. */
+  g_ad_stop = false;
+  g_ad_stopped = false;
+  const bool created = xTaskCreatePinnedToCore(tcp_listen_task, "tcp_listen", 32768,
+                                               nullptr, 2, nullptr, 0) == pdPASS;
+  g_ad_task = created;
+  return created ? 0 : -1;
+}
+
+/* Stop the AirDrop receiver and give its memory back.
+ *
+ * The inverse of ad_begin(), and the reason it exists: a sketch that wants the radio for
+ * something else (a phone hot-spot, say) has to hand AWDL back through awdl_end(), and
+ * that destroys the netif the listener's descriptors are bound to. Freeing them from
+ * another task after the netif is gone is a use-after-free, so the listener closes its
+ * own and deletes itself.
+ *
+ * The TLS contexts are freed here too. They are ~31.5 KB of internal RAM, which is the
+ * difference between a BLE controller fitting afterwards and not: the whole point of the
+ * teardown is to hand that memory over. airdrop_tls_init() re-creates them from scratch on
+ * the next ad_begin(), and its retry path already frees before re-initialising, so a
+ * free here costs nothing but a fresh handshake on the way back.
+ *
+ * Returns 0 when the listener is gone, -1 if it did not acknowledge within one second. A
+ * caller must NOT proceed to reuse the radio/RAM on -1: nothing was freed. */
+int ad_end(void) {
+  if (!g_ad_task) return 0;                       /* never started, nothing to stop */
+  g_ad_stop = true;
+  if (g_listen_fd >= 0) shutdown(g_listen_fd, SHUT_RDWR);   /* wake select() */
+  for (int i = 0; i < 1000 && !g_ad_stopped; i++) vTaskDelay(1);
+  if (!g_ad_stopped) { g_ad_stop = false; return -1; }
+  g_ad_task = false;                              /* the task deleted itself */
+
+  mbedtls_ssl_free(&g_ssl);
+  mbedtls_ssl_cache_free(&g_cache);
+  mbedtls_ssl_config_free(&g_tlsconf);
+  mbedtls_pk_free(&g_pkey);
+  mbedtls_x509_crt_free(&g_srvcert);
+  mbedtls_ctr_drbg_free(&g_ctr_drbg);
+  mbedtls_entropy_free(&g_entropy);
+  g_tls_ready = false;
+  g_listener_errno = 0;
+  return 0;
 }
 
 /* --- telemetry ------------------------------------------------------------ */
@@ -2104,6 +2276,7 @@ void ad_stats_read(struct AdStatus *out) {
   { uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     out->rx_active = g_rx_active && (uint32_t)(now_ms - g_rx_touch_ms) <= AD_RX_STALL_MS; }
   out->rx_bytes    = g_rx_bytes;
+  out->rx_total    = g_rx_total;
   out->rx_max      = g_rx_max_eff;
   out->files_ok    = g_files_ok;
   out->file_err    = g_img_err;

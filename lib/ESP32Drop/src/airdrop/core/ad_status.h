@@ -30,6 +30,10 @@ struct AdStatus {
   /* --- a transfer in flight ------------------------------------------------------- */
   bool     rx_active;
   uint32_t rx_bytes;        /* compressed bytes received so far                      */
+  uint32_t rx_total;        /* the size the sender declared (TotalBytes), 0 if silent.
+                               A FILE size, not a body length -- the body is the
+                               compressed archive -- so it is a denominator for a
+                               rougher bar, not an exact one.                      */
   uint32_t rx_max;          /* the archive ceiling in force, in bytes. What ad_begin()
                                was asked for, or less when PSRAM could not supply it;
                                0 before the first transfer has sized it.             */

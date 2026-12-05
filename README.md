@@ -55,9 +55,17 @@ WLAN 模式由固件挂载 TF 卡。收到小米互传请求时，网页服务�
 
 ### ESP32-S3 单板接收
 
-`flash.bat` 默认烧录 USB 网卡 + 原生 AirDrop 接收版。该版本使用 Arduino-ESP32 3.3.8 和 [ESP32Drop](https://github.com/s-iwaki-d/ESP32Drop) 的 0BSD 源码（版本 `92bdc1221924ca522f3ccbebbd9353612ce5b2d7`）。开机后，ESP32-S3 用 2.4 GHz 信道 6 建立 AWDL，iPhone 在分享菜单中选择 **MultiDrop**。后台接收任务逐段解压并写入 TF 卡临时文件，收到完整归档并同步到卡后才公布 `/AirDrop` 下的文件，并向 iPhone 确认。接收缓冲大小固定，文件大小受发送端格式和 TF 文件系统可用空间约束。每批最多保存 256 个普通文件。
+`flash.bat` 默认烧录 **USB 网卡 + 隔空投送 + 小米互传** 的三合一固件。该版本使用 Arduino-ESP32 3.3.8 和 [ESP32Drop](https://github.com/s-iwaki-d/ESP32Drop) 的 0BSD 源码（版本 `92bdc1221924ca522f3ccbebbd9353612ce5b2d7`）。开机后 ESP32-S3 用 2.4 GHz 信道 6 建立 AWDL，iPhone/iPad 在分享菜单中选择 **MultiDrop**。后台接收任务逐段解压并写入 TF 卡临时文件，收到完整归档并同步到卡后才公布 `/AirDrop` 下的文件，并向 Apple 设备确认。接收缓冲大小固定，文件大小受发送端格式和 TF 文件系统可用空间约束。每批最多保存 256 个普通文件。
 
-AWDL 独占板子的 Wi-Fi 射频。电脑通过 USB 网卡访问 `http://192.168.77.1` 管理文件，默认登录为 `tk` / `1234`。AirDrop 和网页访问共用 TF 文件系统锁。要切回 MiShare 和普通 WLAN，使用 `flash-usb-network.bat`。
+**两种分享方式轮流占用射频，不能同时在线。** 原因是硬的：AWDL 独占 Wi-Fi 驱动，而 BLE 控制器（小米互传用）和 AWDL 又无法同时驻留——实测传输时内部 RAM 只剩约 20 KB。固件因此按周期轮换：
+
+- 约 **25 秒** 监听隔空投送（屏幕显示 `Listening: AirDrop`）；
+- 约 **15 秒** 监听小米互传（屏幕显示 `Listening: MiShare`），期间收到小米发送请求就切到手机热点接收，完成后自动回到隔空投送；
+- 正在接收隔空投送文件时不会被打断，窗口自动延长到传输结束。
+
+USB 网卡与网页文件管理始终可用：它是 USB gadget，不占用这块射频。电脑访问 `http://192.168.77.1`，默认登录为 `tk` / `1234`。AirDrop、小米互传和网页访问共用 TF 文件系统锁。
+
+隔空投送能否被发现取决于 AWDL 窗口锁定的质量（日志里 `lock=` 和 `health=`）。`lock=1` 时通常几秒内出现磁贴；`lock=0` 时需要等窗口锁定，可能慢到几十秒。小米互传只在上面的 15 秒窗口内可见，手机如果在窗口外点分享，再点一次即可。
 
 ### Linux OWL 桥接
 

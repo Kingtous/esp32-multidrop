@@ -14,6 +14,25 @@
 #include <esp_system.h>
 
 namespace {
+/* THE BLE API CHANGED MEANING BETWEEN THE TWO CORES THIS FIRMWARE IS BUILT AGAINST.
+ *
+ * arduino-esp32 2.x made BLE's advertisement payload an std::string; 3.x went back to
+ * Arduino's String. The USB-NCM environment builds against 2.x and the combined
+ * AirDrop+MiShare environment against 3.x, so the three places that touch manufacturer
+ * data are written in terms of whichever one the core provides.
+ *
+ * ADV_TYPE_NONCONN_IND is the esp_ble_adv_type_t enumerator 0x03. 2.x takes the enum and
+ * has it in scope; 3.x takes a uint8_t and no longer pulls esp_gap_ble_api.h in through
+ * BLEAdvertising.h, so both the name and the type are gone there. The value is fixed by
+ * the Bluetooth spec and by every IDF that has this API. */
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+using BleAdvString = String;
+#define MISHARE_ADV_TYPE 0x03
+#else
+using BleAdvString = std::string;
+#define MISHARE_ADV_TYPE ADV_TYPE_NONCONN_IND
+#endif
+
 constexpr char DeviceName[] = "MultiDrop";
 constexpr uint16_t CompanyId = 0x038f;
 constexpr uint32_t OfferLifetimeMs = 20000;
@@ -96,9 +115,9 @@ class OfferListener : public BLEAdvertisedDeviceCallbacks {
         if (!device.haveManufacturerData()) {
             return;
         }
-        const std::string data = device.getManufacturerData();
+        const BleAdvString data = device.getManufacturerData();
         Offer offer{};
-        if (parseOffer(reinterpret_cast<const uint8_t *>(data.data()), data.size(), offer)) {
+        if (parseOffer(reinterpret_cast<const uint8_t *>(data.c_str()), data.length(), offer)) {
             xQueueSend(offers, &offer, 0);
         }
     }
@@ -134,14 +153,21 @@ bool initDiscovery() {
         // Capability bit 3 advertises 5 GHz support. The ESP32-S3 is 2.4 GHz only.
         0x38, 0x40, 0x04, 0x30,
     };
-    std::string data(reinterpret_cast<const char *>(header), sizeof(header));
-    data.append(DeviceName, nameLength);
-    data.append(reinterpret_cast<const char *>(capabilities), sizeof(capabilities));
+    /* Assembled as bytes, not as a string. Both candidate string types lost the buffer
+       operations this used to call -- Arduino's String has append() only for String in
+       3.x, and std::string's append(const char*, n) is a different overload set -- so the
+       payload is built in one array and handed over once. Byte-for-byte identical to the
+       order the protocol specifies: header, device name, capability bytes. */
+    uint8_t payload[sizeof(header) + nameLength + sizeof(capabilities)];
+    memcpy(payload, header, sizeof(header));
+    memcpy(payload + sizeof(header), DeviceName, nameLength);
+    memcpy(payload + sizeof(header) + nameLength, capabilities, sizeof(capabilities));
     BLEAdvertisementData advertisement;
     advertisement.setFlags(0x06);
-    advertisement.setManufacturerData(data);
+    advertisement.setManufacturerData(
+        BleAdvString(reinterpret_cast<const char *>(payload), sizeof(payload)));
     auto *advertiser = BLEDevice::getAdvertising();
-    advertiser->setAdvertisementType(ADV_TYPE_NONCONN_IND);
+    advertiser->setAdvertisementType(MISHARE_ADV_TYPE);
     advertiser->setScanResponse(false);
     discoveryAdvertisement = advertisement;
     advertiser->setAdvertisementData(discoveryAdvertisement);
@@ -238,7 +264,7 @@ void receiveMiShare(Print &log, FsVolume &volume) {
     };
     BLEAdvertisementData advertisement;
     advertisement.setFlags(0x06);
-    advertisement.setManufacturerData(std::string(reinterpret_cast<const char *>(response), sizeof(response)));
+    advertisement.setManufacturerData(BleAdvString(reinterpret_cast<const char *>(response), sizeof(response)));
     advertiser->setAdvertisementData(advertisement);
     advertiser->start();
     logHex(log, "MiShare: accept advert ", response, sizeof(response));

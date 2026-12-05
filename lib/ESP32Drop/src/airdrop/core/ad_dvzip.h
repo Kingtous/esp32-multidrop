@@ -39,6 +39,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 
 #define AD_DVZIP_FLAG 0x80000000u   /* bit 31, seen set on a real record header */
 
@@ -178,12 +179,33 @@ static inline uint32_t ad_dvzip_drain(const uint8_t *buf, uint32_t len, bool fin
 
 /* Cheap shape test, used to tell a DvZip body from a gzip or a bare cpio. Deliberately
    only looks at the FIRST record: a body whose later records we cannot interpret is still
-   a DvZip body, and calling it "not a cpio/gzip" instead would be a worse diagnosis. */
+   a DvZip body, and calling it "not a cpio/gzip" instead would be a worse diagnosis.
+ *
+ * TWO READINGS THAT WERE WRONG, both of them rejecting real bodies as 415:
+ *
+ *  - A STORED first record. Its payload is literal bytes, so the zlib test can never
+ *    pass on it -- and a stored record is exactly what a sender uses when deflate stops
+ *    paying, which for a small file is record 0. The first record of a real body is a
+ *    cpio fragment either way, so a flagged record is recognised by that instead.
+ *  - "first > len - 4". That compares the record's length against bytes that have
+ *    ARRIVED, and this probe runs as soon as ten bytes are buffered -- while record 0 is
+ *    still fragmented across TCP segments. A perfectly ordinary 128 KiB record therefore
+ *    failed the test on the first call. The length cannot be checked here; the zlib
+ *    header can, and it is what actually distinguishes a DvZip body (in[4..5] are the
+ *    CMF/FLG pair, whose check value is a multiple of 31).
+ *
+ * Both are strictly LESS rejecting, which is the safe direction: a body that slips
+ * through is then walked by ad_dvzip_drain() and fails there with a real diagnosis
+ * instead of being turned away at the door. */
 static inline bool ad_dvzip_looks_like(const uint8_t *in, uint32_t len) {
   if (len < 10) return false;
   uint32_t first = ((uint32_t)in[0] << 24) | ((uint32_t)in[1] << 16) |
                    ((uint32_t)in[2] << 8) | (uint32_t)in[3];
-  if (first == 0 || first > len - 4) return false;
+  if (ad_dvzip_is_flagged(first)) {
+    /* Stored: the payload is the cpio itself (odc or newc magic). */
+    return memcmp(in + 4, "07070", 5) == 0;
+  }
+  if (first == 0) return false;
   if (in[4] != 0x78) return false;                       /* zlib CMF */
   return ((((uint32_t)in[4] << 8) | in[5]) % 31) == 0;   /* CMF/FLG check value */
 }

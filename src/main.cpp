@@ -16,6 +16,7 @@
 #include <esp_system.h>
 #include <sdmmc_cmd.h>
 #ifdef MULTIDROP_NATIVE_AIRDROP
+#include "mode_manager.h"
 #include "native_airdrop.h"
 #endif
 
@@ -169,6 +170,11 @@ void setup() {
     }
     if (!startNativeAirDrop(console, wlanVolume)) {
         console.println("AirDrop: receiver startup failed");
+    } else {
+        /* The AirDrop receiver and the Xiaomi MiShare flow share one radio and cannot both
+           be resident; the scheduler decides whose turn it is and the USB file page keeps
+           serving either way. */
+        startModeManager(console, wlanVolume);
     }
 }
 
@@ -176,6 +182,7 @@ void loop() {
     if (wlanMode) {
         applyWlanSettings();
     }
+    pollNativeAirDropDisplay();
     delay(100);
 }
 #else

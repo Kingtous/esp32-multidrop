@@ -6,6 +6,16 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <mbedtls/md5.h>
+/* mbedTLS 3.x (the ESP-IDF 5 framework the AirDrop environment builds against) dropped
+   the "_ret" suffix: mbedtls_md5_starts_ret() became mbedtls_md5_starts(). Same function,
+   same signature and same return value, so one spelling per version is all this needs --
+   the other environments still build against IDF 4.4, where the old names are the only
+   ones that exist. */
+#if defined(MBEDTLS_VERSION_MAJOR) && MBEDTLS_VERSION_MAJOR >= 3
+#define mbedtls_md5_starts_ret mbedtls_md5_starts
+#define mbedtls_md5_update_ret mbedtls_md5_update
+#define mbedtls_md5_finish_ret mbedtls_md5_finish
+#endif
 #include <ctype.h>
 #include <algorithm>
 #include <freertos/queue.h>

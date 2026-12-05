@@ -134,6 +134,19 @@ struct AwdlDiag {
 
   /* --- frames, by what they turned out to be -------------------------------------- */
   volatile uint32_t data, sync_frames, data_any, data_ucast, to_us;
+  /* THE GAUGE'S INPUT, counted where it is decided rather than where it arrives.
+     sync_frames is incremented on BOTH sides of the PSF test -- once when a sync frame
+     is dropped for the wrong subtype and once when it was accepted -- so it cannot answer
+     the question that decides whether a badge will ever be discoverable: did we receive
+     PSFs at all, or did we receive action frames and throw every one of them away?
+     These two split it. A badge that reports psf=0 forever has never had a chance to
+     lock, and one that reports psf>0 with locked=0 has had the chance and lost it. */
+  volatile uint32_t psf_seen;         /* PSF handed to the gauge (subtype 0)          */
+  volatile uint32_t psf_subtype_skip; /* sync frames dropped: subtype != 0            */
+  /* Where the ch6 availability mask came from: 0 none, 1 the elected peer's chanseq
+     TLV, 2 the measured histogram fallback. A badge whose mask is always "measured" has
+     never parsed a chanseq, which is a different failure from parsing one badly. */
+  volatile uint8_t  ch6_src;
   volatile uint32_t v6_icmp, v6_ns, v6_mdns, v6_other, v6_svc, v6_adrp;
   volatile uint32_t ns_to_us;         /* NS whose TARGET is our link-local: a peer is
                                          resolving US, so it means to connect */

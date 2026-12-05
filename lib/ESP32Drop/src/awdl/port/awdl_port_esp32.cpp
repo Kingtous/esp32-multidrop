@@ -705,8 +705,10 @@ static void handle_sync(const struct AwdlActionHdr *h, const struct AwdlSyncPara
 
   // Only PSFs drive the gauge. There is no PSF-vs-MIF offset to correct for: measured
   // across the two subtypes, the bias is -9us.
-  if (si != 0) { taskEXIT_CRITICAL(&g_mux); g_diag.sync_frames++; return; }
+  if (si != 0) { taskEXIT_CRITICAL(&g_mux); g_diag.sync_frames++;
+                 g_diag.psf_subtype_skip++; return; }
 
+  g_diag.psf_seen++;                    /* the gauge is about to be given a sample */
   uint32_t gph = ga_on_frame(&g_gauge, src, rx_ts, phy_tx, aw_seq_raw);
   if (gph == GA_NONE) {                 // gauge not locked, stale, or this sender
     g_diag.gauge_skip++;                     // disagrees with the mesh right now
@@ -1365,8 +1367,10 @@ static Selection awdl_elect_and_publish() {
     nw.phase = phase; nw.freq = freq; nw.tlast = tlast;
     nw.have_lock = true;
     nw.meas_mask = mask_meas; nw.chanseq_mask = mask_chanseq;   // published together
-    if (mask_chanseq) { nw.ch6_mask = mask_chanseq; nw.ch6_slot = (int8_t)ch6_slot_of(addr[chosen]); }
-    else                { nw.ch6_mask = mask_meas;    nw.ch6_slot = (int8_t)mpk; }
+    if (mask_chanseq) { nw.ch6_mask = mask_chanseq; nw.ch6_slot = (int8_t)ch6_slot_of(addr[chosen]);
+                        g_diag.ch6_src = 1; }
+    else                { nw.ch6_mask = mask_meas;    nw.ch6_slot = (int8_t)mpk;
+                        g_diag.ch6_src = 2; }
     // lock_rx means "when we last had a window we could transmit into" -- which is the
     // thing a coast would be coasting -- so it advances only when there IS a mask.
     if (nw.ch6_mask) nw.lock_rx = rx_now;

@@ -87,6 +87,17 @@ void ad_on_archive_stream(const AdArchiveSink *sink);
  * decoded archive. That is the most an explicit max_receive can actually get. */
 int  ad_begin(const char *name, uint32_t max_receive);
 
+/* Stop the receiver and give its memory back: the listener task, its 32 KB stack, its
+ * descriptors, and the mbedTLS contexts. The inverse of ad_begin(), and it exists so a
+ * sketch can hand the radio and ~31.5 KB of internal RAM to something else (a phone
+ * hot-spot, a BLE stack) and take them back later -- see awdl_end(), which this must be
+ * called BEFORE: the listener's sockets are bound to the netif awdl_end() destroys.
+ *
+ * Returns 0 once the listener has closed its own descriptors and deleted itself, -1 if it
+ * did not answer within one second. On -1 nothing was freed: do not reuse the memory.
+ * A later ad_begin() works, because airdrop_tls_init() rebuilds its contexts from scratch. */
+int  ad_end(void);
+
 /* Fires pending callbacks on the calling task. Cheap when there is nothing to do.
    Blocking inside a callback costs nothing on the air: the transmit cadence is owned by
    the AWDL layer's own task and does not depend on this being called promptly. */

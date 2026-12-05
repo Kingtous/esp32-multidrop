@@ -60,6 +60,14 @@ struct HttpServe {
   http_pred_fn   peer_waiting;   // optional: a connection is pending on the listener
   http_upload_fn upload;         // the /Upload body pipeline (firmware: rx_upload)
 
+  /* The file size the sender declares in the /Upload request's "TotalBytes" header.
+     A CHUNKED body carries no length of its own, so without this a progress display has
+     no denominator and can only count up. Zero means the sender did not say -- and it is
+     a file size, NOT a body length: the body is the compressed archive, so a percentage
+     against this is an estimate that reads low until the transfer ends (deflate makes
+     the body smaller than the file, never larger). */
+  int total_bytes;
+
   uint32_t enter_ms;             // when the HTTP phase began (for http_idle_end)
 };
 
@@ -131,6 +139,7 @@ static void serve_http_run(struct HttpServe *sv) {
     bool is_up   = (strncmp(reqline, "POST /Upload", 12) == 0);
 
     int clen = 0; bool chunked = false, expect100 = false;
+    sv->total_bytes = 0;
     bool hdr_ok = true;
     for (;;) {                                         // headers up to the blank line
       int hl = hr_line(r, line, sizeof(line));
@@ -139,6 +148,7 @@ static void serve_http_run(struct HttpServe *sv) {
                                                        // rest of the headers and the
                                                        // body are still out there
       if      (strncasecmp(line, "Content-Length:", 15) == 0)  { clen = atoi(line + 15); }
+      else if (strncasecmp(line, "TotalBytes:", 11) == 0)      { sv->total_bytes = atoi(line + 11); }
       else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0 && strstr(line, "chunked")) chunked = true;
       else if (strncasecmp(line, "Expect:", 7) == 0 && strstr(line, "100")) expect100 = true;
     }
@@ -151,7 +161,8 @@ static void serve_http_run(struct HttpServe *sv) {
     if (clen < 0) clen = 0;
     const uint32_t t_req = sv->now(sv);
     served++;
-    SV_LOG(sv, "req %s clen=%d chunk=%d exp100=%d", reqline, clen, chunked, expect100);
+    SV_LOG(sv, "req %s clen=%d chunk=%d exp100=%d total=%d", reqline, clen, chunked,
+           expect100, sv->total_bytes);
 
     if (expect100) {
       const char *c = "HTTP/1.1 100 Continue\r\n\r\n";
