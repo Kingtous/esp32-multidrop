@@ -13,6 +13,9 @@
 #include <esp_netif.h>
 #include <tusb.h>
 #include <device/usbd_pvt.h>
+#ifdef MULTIDROP_NATIVE_AIRDROP
+#include <class/net/ncm.h>
+#endif
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -100,7 +103,33 @@ bool completeTransfer(uint8_t port, uint8_t endpoint, xfer_result_t result, uint
 }
 
 #ifdef MULTIDROP_NATIVE_AIRDROP
+uint8_t ncmControlInterface;
+
+// Match the bundled TinyUSB parameters, with both divisors set to 4 as in
+// TinyUSB #3914. Current Windows UsbNcm rejects the bundled value of 1.
+alignas(4) ntb_parameters_t ntbParameters = {
+    .wLength = sizeof(ntb_parameters_t),
+    .bmNtbFormatsSupported = 1,
+    .dwNtbInMaxSize = CFG_TUD_NCM_IN_NTB_MAX_SIZE,
+    .wNdbInDivisor = 4,
+    .wNdbInPayloadRemainder = 0,
+    .wNdbInAlignment = 4,
+    .wReserved = 0,
+    .dwNtbOutMaxSize = CFG_TUD_NCM_OUT_NTB_MAX_SIZE,
+    .wNdbOutDivisor = 4,
+    .wNdbOutPayloadRemainder = 0,
+    .wNdbOutAlignment = 4,
+    .wNtbOutMaxDatagrams = CFG_TUD_NCM_OUT_MAX_DATAGRAMS_PER_NTB,
+};
+
 bool controlNetwork(uint8_t port, uint8_t stage, const tusb_control_request_t *request) {
+    if (request->bmRequestType_bit.type == TUSB_REQ_TYPE_CLASS &&
+        request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_INTERFACE &&
+        request->bmRequestType_bit.direction == TUSB_DIR_IN &&
+        request->wIndex == ncmControlInterface && request->bRequest == NCM_GET_NTB_PARAMETERS) {
+        return stage != CONTROL_STAGE_SETUP ||
+               tud_control_xfer(port, request, &ntbParameters, sizeof(ntbParameters));
+    }
     const bool handled = netd_control_xfer_cb(port, stage, request);
     if (handled && stage == CONTROL_STAGE_SETUP &&
         request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD &&
@@ -147,6 +176,9 @@ uint16_t networkDescriptor(uint8_t *destination, uint8_t *itf) {
         TUD_CDC_NCM_DESCRIPTOR(*itf, label, macIndex, uint8_t(0x80 | notification),
                                16, data, uint8_t(0x80 | data), 64, CFG_TUD_NET_MTU),
     };
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    ncmControlInterface = *itf;
+#endif
     memcpy(destination, descriptor, sizeof(descriptor));
     *itf += 2;
     return sizeof(descriptor);
@@ -223,6 +255,12 @@ extern "C" bool tud_network_recv_cb(const uint8_t *data, uint16_t length) {
 }
 
 bool startUsbNetwork(Print &log) {
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    // Both CDC serial and CDC-NCM describe their interface groups with IADs.
+    USB.usbClass(TUSB_CLASS_MISC);
+    USB.usbSubClass(MISC_SUBCLASS_COMMON);
+    USB.usbProtocol(MISC_PROTOCOL_IAD);
+#endif
     transmitQueue = xQueueCreate(8, sizeof(Frame *));
     if (!transmitQueue || esp_read_mac(tud_network_mac_address, ESP_MAC_WIFI_STA) != ESP_OK) {
         return false;

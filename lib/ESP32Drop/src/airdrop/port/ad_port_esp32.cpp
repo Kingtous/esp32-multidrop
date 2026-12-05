@@ -37,6 +37,7 @@
  * so it is enforced by grep in tools/check-library.sh instead.
  */
 #include <Arduino.h>          /* millis(), Serial -- the Serial uses leave at the strip */
+#include <atomic>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,7 @@
 #include <errno.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "lwip/sockets.h"
 #include "esp_heap_caps.h"    /* heap_caps_malloc(..., MALLOC_CAP_SPIRAM): decode in PSRAM */
 
@@ -762,6 +764,21 @@ static int tls_cache_set_probe(void *data, unsigned char const *id, size_t idlen
 }
 #endif  /* AD_DIAG_DETAIL */
 
+static bool tls_contexts_initialized;
+
+static void free_tls_contexts() {
+  if (!tls_contexts_initialized) return;
+  mbedtls_ssl_free(&g_ssl);
+  mbedtls_ssl_cache_free(&g_cache);
+  mbedtls_ssl_config_free(&g_tlsconf);
+  mbedtls_pk_free(&g_pkey);
+  mbedtls_x509_crt_free(&g_srvcert);
+  mbedtls_ctr_drbg_free(&g_ctr_drbg);
+  mbedtls_entropy_free(&g_entropy);
+  tls_contexts_initialized = false;
+  g_tls_ready = false;
+}
+
 static void airdrop_tls_init() {
   if (g_tls_ready) return;
   /* A RETRY MUST GIVE BACK WHAT THE LAST ATTEMPT TOOK.
@@ -781,17 +798,7 @@ static void airdrop_tls_init() {
    *
    * With the frees below, a pass that fails costs nothing, so a transient failure heals on
    * the next tick instead of becoming permanent. */
-  static bool tried = false;
-  if (tried) {
-    mbedtls_ssl_free(&g_ssl);
-    mbedtls_ssl_cache_free(&g_cache);
-    mbedtls_ssl_config_free(&g_tlsconf);
-    mbedtls_pk_free(&g_pkey);
-    mbedtls_x509_crt_free(&g_srvcert);
-    mbedtls_ctr_drbg_free(&g_ctr_drbg);
-    mbedtls_entropy_free(&g_entropy);
-  }
-  tried = true;
+  free_tls_contexts();
   mbedtls_entropy_init(&g_entropy);
   mbedtls_ctr_drbg_init(&g_ctr_drbg);
   mbedtls_x509_crt_init(&g_srvcert);
@@ -799,6 +806,7 @@ static void airdrop_tls_init() {
   mbedtls_ssl_config_init(&g_tlsconf);
   mbedtls_ssl_init(&g_ssl);
   mbedtls_ssl_cache_init(&g_cache);
+  tls_contexts_initialized = true;
   const char *pers = "ESP32Drop-tls";
   int r;
   const psa_status_t psa = psa_crypto_init();
@@ -1798,28 +1806,33 @@ void receive_archive(HttpServe *server, bool chunked, int length) {
 }
 }
 
+static std::atomic<bool> upload_active{false};
+
 static void sv_upload(struct HttpServe *s, bool chunked, int clen) {
+  upload_active.store(true);
   /* The denominator, taken once per /Upload and before either pipeline starts. Both of
      them publish g_rx_bytes; only the request headers know what it is a fraction OF. */
   g_rx_total = s->total_bytes > 0 ? (uint32_t)s->total_bytes : 0;
   if (archive_sink) receive_archive(s, chunked, clen);
   else rx_upload(s->r, chunked, clen);
+  upload_active.store(false);
 }
 /* Zero-timeout look at the listening socket: is the upload connection already sitting in
    the backlog? It is how the /Ask drain knows the sender has read our 200 -- see the note
    at the drain in ad_serve.h. */
 static int g_listen_fd = -1;
 static volatile int g_listener_errno = 0;
-/* Stop request / acknowledgement between ad_end() and tcp_listen_task. The task deletes
-   itself, so the acknowledgement is the only way the caller can know the 32 KB stack and
-   the descriptors are gone before it frees the netif underneath them. */
+/* The listener closes its sockets and suspends before its owner frees the stack. */
 static volatile bool g_ad_stop = false;
 static volatile bool g_ad_stopped = false;
 /* Whether a listener task exists at all. Checked instead of inferring it from g_listen_fd:
    between task creation and the first bind() the descriptor is -1, and a teardown that
    read that as "never started" would leave a task running on a netif about to be
    destroyed. */
-static volatile bool g_ad_task = false;
+static TaskHandle_t g_ad_task = nullptr;
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+static bool g_ad_stack_external = false;
+#endif
 static bool sv_peer_waiting(struct HttpServe *) {
   if (g_listen_fd < 0) return false;
   fd_set rf; FD_ZERO(&rf); FD_SET(g_listen_fd, &rf);
@@ -1939,9 +1952,9 @@ static void tcp_listen_task(void *) {
     if (g_ad_stop) {
       if (ls >= 0) { close(ls); ls = -1; g_listen_fd = -1; }
       for (int i = 0; i < MAXC; i++) if (conn[i] >= 0) { close(conn[i]); conn[i] = -1; }
-      g_ad_stopped = true;
       g_listen_fd = -1;
-      vTaskDelete(nullptr);
+      g_ad_stopped = true;
+      for (;;) vTaskSuspend(nullptr);
     }
 #ifdef AD_DIAG_DETAIL
     { uint32_t hw = (uint32_t)uxTaskGetStackHighWaterMark(nullptr);
@@ -2183,6 +2196,7 @@ static bool g_ad_role_receiver = false;
 bool ad_role_is_receiver(void) { return g_ad_role_receiver; }
 
 int ad_begin(const char *name, uint32_t max_receive) {
+  if (g_ad_task) return -1;
   /* The roles are exclusive: a receiver holds a 32 KB listener stack and a sender holds a
      TLS client context for its whole life, and neither leaves room for the other beside
      AWDL. Recording which one claimed the device lets the second attempt be refused
@@ -2210,19 +2224,32 @@ int ad_begin(const char *name, uint32_t max_receive) {
   awdl_rx_tap_set(ad_rx_tap, nullptr);
   /* No announce callback is registered -- there is no periodic multicast announcement, for
      the reasons set out in the note above ad_respond(). The hook itself stays available. */
-  /* 32 KB: mbedTLS handshake state is on this stack, and CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC
-   * means it cannot be moved to PSRAM.
-   *
-   * CORE 0, PRIORITY 2. It was core 1, where it round-robined with awdl_cad (priority 2)
+  /* CORE 0, PRIORITY 2. It was core 1, where it round-robined with awdl_cad (priority 2)
    * and stood in front of awdl_proc (priority 3) for the length of every handshake and
    * every SD write. The frame path is the one thing on this part that cannot be delayed:
    * a slot missed is a frame the peer never hears. mbedTLS and the filesystem are happy
    * anywhere, so they go on the core that has room. */
   g_ad_stop = false;
   g_ad_stopped = false;
-  const bool created = xTaskCreatePinnedToCore(tcp_listen_task, "tcp_listen", 32768,
-                                               nullptr, 2, nullptr, 0) == pdPASS;
-  g_ad_task = created;
+  bool created = false;
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+  // This task performs network and SD I/O. Flash/NVS operations stay on internal stacks.
+  created = xTaskCreatePinnedToCoreWithCaps(tcp_listen_task, "tcp_listen", 32768,
+      nullptr, 2, &g_ad_task, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
+  g_ad_stack_external = created;
+#endif
+  if (!created) {
+    created = xTaskCreatePinnedToCore(tcp_listen_task, "tcp_listen", 32768,
+                                      nullptr, 2, &g_ad_task, 0) == pdPASS;
+  }
+  if (!created) {
+    created = xTaskCreatePinnedToCore(tcp_listen_task, "tcp_listen", 20480, nullptr, 2,
+                                      &g_ad_task, 0) == pdPASS;
+  }
+  if (!created) {
+    g_ad_task = nullptr;
+    awdl_rx_tap_set(nullptr, nullptr);
+  }
   return created ? 0 : -1;
 }
 
@@ -2232,7 +2259,7 @@ int ad_begin(const char *name, uint32_t max_receive) {
  * something else (a phone hot-spot, say) has to hand AWDL back through awdl_end(), and
  * that destroys the netif the listener's descriptors are bound to. Freeing them from
  * another task after the netif is gone is a use-after-free, so the listener closes its
- * own and deletes itself.
+ * own and suspends while this function releases its stack.
  *
  * The TLS contexts are freed here too. They are ~31.5 KB of internal RAM, which is the
  * difference between a BLE controller fitting afterwards and not: the whole point of the
@@ -2243,21 +2270,22 @@ int ad_begin(const char *name, uint32_t max_receive) {
  * Returns 0 when the listener is gone, -1 if it did not acknowledge within one second. A
  * caller must NOT proceed to reuse the radio/RAM on -1: nothing was freed. */
 int ad_end(void) {
-  if (!g_ad_task) return 0;                       /* never started, nothing to stop */
+  if (!g_ad_task) return 0;
   g_ad_stop = true;
   if (g_listen_fd >= 0) shutdown(g_listen_fd, SHUT_RDWR);   /* wake select() */
-  for (int i = 0; i < 1000 && !g_ad_stopped; i++) vTaskDelay(1);
-  if (!g_ad_stopped) { g_ad_stop = false; return -1; }
-  g_ad_task = false;                              /* the task deleted itself */
+  const TickType_t started = xTaskGetTickCount();
+  while (!g_ad_stopped || eTaskGetState(g_ad_task) != eSuspended) {
+    if (xTaskGetTickCount() - started >= pdMS_TO_TICKS(1500)) return -1;
+    vTaskDelay(1);
+  }
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+  if (g_ad_stack_external) vTaskDeleteWithCaps(g_ad_task);
+  else
+#endif
+    vTaskDelete(g_ad_task);
+  g_ad_task = nullptr;
 
-  mbedtls_ssl_free(&g_ssl);
-  mbedtls_ssl_cache_free(&g_cache);
-  mbedtls_ssl_config_free(&g_tlsconf);
-  mbedtls_pk_free(&g_pkey);
-  mbedtls_x509_crt_free(&g_srvcert);
-  mbedtls_ctr_drbg_free(&g_ctr_drbg);
-  mbedtls_entropy_free(&g_entropy);
-  g_tls_ready = false;
+  free_tls_contexts();
   g_listener_errno = 0;
   return 0;
 }
@@ -2265,6 +2293,7 @@ int ad_end(void) {
 /* --- telemetry ------------------------------------------------------------ */
 
 void ad_stats_read(struct AdStatus *out) {
+  out->upload_active = upload_active.load();
   out->tcp_accept  = g_tcp_accept;
   out->tls_ok      = g_tls_ok;
   out->discover_ok = g_discover_ok;

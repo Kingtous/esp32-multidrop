@@ -179,11 +179,12 @@ void setup() {
 }
 
 void loop() {
+    pollModeButton();
     if (wlanMode) {
         applyWlanSettings();
     }
     pollNativeAirDropDisplay();
-    delay(100);
+    delay(10);
 }
 #else
 void setup() {

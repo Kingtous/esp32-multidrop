@@ -2,9 +2,9 @@
 #include "mi_share.h"
 #include <BLEDevice.h>
 #include <WiFi.h>
-#if MISHARE_WIFI_ONLY_TRANSFER
-#include <esp_bt.h>
 #include <esp_wifi.h>
+#if MISHARE_WIFI_ONLY_TRANSFER || defined(MULTIDROP_NATIVE_AIRDROP)
+#include <esp_bt.h>
 #endif
 #include <atomic>
 #include <mbedtls/aes.h>
@@ -14,23 +14,10 @@
 #include <esp_system.h>
 
 namespace {
-/* THE BLE API CHANGED MEANING BETWEEN THE TWO CORES THIS FIRMWARE IS BUILT AGAINST.
- *
- * arduino-esp32 2.x made BLE's advertisement payload an std::string; 3.x went back to
- * Arduino's String. The USB-NCM environment builds against 2.x and the combined
- * AirDrop+MiShare environment against 3.x, so the three places that touch manufacturer
- * data are written in terms of whichever one the core provides.
- *
- * ADV_TYPE_NONCONN_IND is the esp_ble_adv_type_t enumerator 0x03. 2.x takes the enum and
- * has it in scope; 3.x takes a uint8_t and no longer pulls esp_gap_ble_api.h in through
- * BLEAdvertising.h, so both the name and the type are gone there. The value is fixed by
- * the Bluetooth spec and by every IDF that has this API. */
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
 using BleAdvString = String;
-#define MISHARE_ADV_TYPE 0x03
 #else
 using BleAdvString = std::string;
-#define MISHARE_ADV_TYPE ADV_TYPE_NONCONN_IND
 #endif
 
 constexpr char DeviceName[] = "MultiDrop";
@@ -39,6 +26,9 @@ constexpr uint32_t OfferLifetimeMs = 20000;
 uint16_t deviceId;
 bool discovering;
 uint32_t offerReceivedAt;
+uint32_t lastDiscoveryLogAt;
+std::atomic<uint32_t> scanReports{0};
+std::atomic<uint32_t> xiaomiReports{0};
 
 BLEAdvertisementData discoveryAdvertisement;
 
@@ -112,12 +102,18 @@ bool parseOffer(const uint8_t *data, size_t length, Offer &offer) {
 
 class OfferListener : public BLEAdvertisedDeviceCallbacks {
     void onResult(BLEAdvertisedDevice device) override {
+        scanReports.fetch_add(1, std::memory_order_relaxed);
         if (!device.haveManufacturerData()) {
             return;
         }
         const BleAdvString data = device.getManufacturerData();
+        const auto *bytes = reinterpret_cast<const uint8_t *>(data.c_str());
+        if (data.length() < 2 || readLe(bytes) != CompanyId) {
+            return;
+        }
+        xiaomiReports.fetch_add(1, std::memory_order_relaxed);
         Offer offer{};
-        if (parseOffer(reinterpret_cast<const uint8_t *>(data.c_str()), data.length(), offer)) {
+        if (parseOffer(bytes, data.length(), offer)) {
             xQueueSend(offers, &offer, 0);
         }
     }
@@ -129,15 +125,28 @@ bool sameOffer(const Offer &a, const Offer &b) {
     return a.sender == b.sender && a.task == b.task && a.nonce == b.nonce;
 }
 
+bool isHandshakeFailure(uint8_t reason) {
+    return reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+           reason == WIFI_REASON_HANDSHAKE_TIMEOUT ||
+           reason == WIFI_REASON_AUTH_FAIL;
+}
+
 void scanFinished(BLEScanResults) {}
 
-bool initDiscovery() {
-    offers = xQueueCreate(8, sizeof(Offer));
+bool initDiscovery(Print &log) {
     if (!offers) {
+        offers = xQueueCreate(8, sizeof(Offer));
+        if (!offers) {
+            log.println("MiShare: cannot allocate offer queue");
+            return false;
+        }
+        deviceId = 1 + esp_random() % 65535;
+    }
+    BLEDevice::init(DeviceName);
+    if (!BLEDevice::getInitialized()) {
+        log.println("MiShare: BLE initialization failed");
         return false;
     }
-    deviceId = 1 + esp_random() % 65535;
-    BLEDevice::init(DeviceName);
     auto *scanner = BLEDevice::getScan();
     scanner->setAdvertisedDeviceCallbacks(&listener, true);
     scanner->setActiveScan(false);
@@ -150,7 +159,7 @@ bool initDiscovery() {
     };
     const uint8_t capabilities[] = {
         0x24, uint8_t(deviceId), uint8_t(deviceId >> 8),
-        // Capability bit 3 advertises 5 GHz support. The ESP32-S3 is 2.4 GHz only.
+        // Keep bit 3 of the second capability byte clear to request a 2.4 GHz hotspot.
         0x38, 0x40, 0x04, 0x30,
     };
     /* Assembled as bytes, not as a string. Both candidate string types lost the buffer
@@ -167,32 +176,89 @@ bool initDiscovery() {
     advertisement.setManufacturerData(
         BleAdvString(reinterpret_cast<const char *>(payload), sizeof(payload)));
     auto *advertiser = BLEDevice::getAdvertising();
-    advertiser->setAdvertisementType(MISHARE_ADV_TYPE);
+#if defined(CONFIG_NIMBLE_ENABLED)
+    // NimBLE takes a GAP connection mode, whereas Bluedroid takes a legacy advertising type.
+    advertiser->setAdvertisementType(BLE_GAP_CONN_MODE_NON);
+#elif defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    advertiser->setAdvertisementType(0x03);  // Bluedroid ADV_TYPE_NONCONN_IND
+#else
+    advertiser->setAdvertisementType(ADV_TYPE_NONCONN_IND);
+#endif
     advertiser->setScanResponse(false);
     discoveryAdvertisement = advertisement;
-    advertiser->setAdvertisementData(discoveryAdvertisement);
+    return true;
+}
+
+bool startAdvertisement(Print &log, BLEAdvertisementData &advertisement) {
+    auto *advertiser = BLEDevice::getAdvertising();
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    if (!advertiser->setAdvertisementData(advertisement)) {
+        log.println("MiShare: BLE advertising data rejected");
+        return false;
+    }
+    if (!advertiser->start()) {
+        log.println("MiShare: BLE advertising failed to start");
+        return false;
+    }
+#else
+    advertiser->setAdvertisementData(advertisement);
+    advertiser->start();
+#endif
     return true;
 }
 }
 
 void startMiShareDiscovery(Print &log) {
     if (discovering) {
-        log.println("MiShare: MultiDrop is already discoverable");
         return;
     }
-    if (!offers && !initDiscovery()) {
-        log.println("MiShare: cannot allocate offer queue");
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    wifi_mode_t mode;
+    const esp_err_t wifiState = esp_wifi_get_mode(&mode);
+    if (wifiState != ESP_ERR_WIFI_NOT_INIT) {
+        log.printf("MiShare: waiting for Wi-Fi to release the driver (%s)\r\n",
+                   esp_err_to_name(wifiState));
+        return;
+    }
+    if (!BLEDevice::getInitialized()) {
+        const auto btState = esp_bt_controller_get_status();
+        if (btState != ESP_BT_CONTROLLER_STATUS_IDLE) {
+            log.printf("MiShare: Bluetooth teardown incomplete (state=%d)\r\n", int(btState));
+            return;
+        }
+        log.printf("MiShare: starting BLE with Wi-Fi off, internal=%u\r\n",
+                   unsigned(esp_get_free_internal_heap_size()));
+        log.flush();
+    }
+#endif
+    if ((!offers || !BLEDevice::getInitialized()) && !initDiscovery(log)) {
         return;
     }
     xQueueReset(offers);
-    if (!BLEDevice::getScan()->start(0, scanFinished)) {
+    scanReports.store(0, std::memory_order_relaxed);
+    xiaomiReports.store(0, std::memory_order_relaxed);
+    auto *scanner = BLEDevice::getScan();
+    if (!scanner->start(0, scanFinished)) {
         log.println("MiShare: BLE scan failed to start");
         return;
     }
-    BLEDevice::getAdvertising()->setAdvertisementData(discoveryAdvertisement);
-    BLEDevice::startAdvertising();
+    if (!startAdvertisement(log, discoveryAdvertisement)) {
+        scanner->stop();
+        return;
+    }
     discovering = true;
+    lastDiscoveryLogAt = millis();
     log.println("MiShare: MultiDrop automatic discovery active");
+}
+
+void stopMiShareDiscovery() {
+    if (BLEDevice::getInitialized()) {
+        BLEDevice::getAdvertising()->stop();
+        BLEDevice::getScan()->stop();
+        BLEDevice::deinit(false);
+    }
+    discovering = false;
+    pendingOffer = false;
 }
 
 bool pollMiShareDiscovery(Print &log, bool usbOwnsCard) {
@@ -200,6 +266,24 @@ bool pollMiShareDiscovery(Print &log, bool usbOwnsCard) {
         return false;
     }
     const uint32_t now = millis();
+    if (now - lastDiscoveryLogAt >= 5000) {
+        lastDiscoveryLogAt = now;
+#if defined(CONFIG_NIMBLE_ENABLED)
+        const bool advertising = BLEDevice::getAdvertising()->isAdvertising();
+        const bool scanning = BLEDevice::getScan()->isScanning();
+        if (!advertising || !scanning) {
+            log.printf("MiShare: BLE discovery stopped (adv=%d scan=%d)\r\n", advertising, scanning);
+            stopMiShareDiscovery();
+            return false;
+        }
+        log.print("MiShare: adv=1 scan=1");
+#else
+        log.print("MiShare: discovery");
+#endif
+        log.printf(" BLE reports=%lu Xiaomi=%lu\r\n",
+                   static_cast<unsigned long>(scanReports.load(std::memory_order_relaxed)),
+                   static_cast<unsigned long>(xiaomiReports.load(std::memory_order_relaxed)));
+    }
     if (pendingOffer && now - offerReceivedAt >= OfferLifetimeMs) {
         pendingOffer = false;
         log.println("MiShare: offer expired; send it again");
@@ -248,9 +332,6 @@ void receiveMiShare(Print &log, FsBlockDevice &storage) {
 void receiveMiShare(Print &log, FsVolume &volume) {
     const Offer offer = lastOffer;
     pendingOffer = false;
-    triedOffer = offer;
-    attemptedAt = millis();
-
     auto *advertiser = BLEDevice::getAdvertising();
     advertiser->stop();
     BLEDevice::getScan()->stop();
@@ -265,8 +346,13 @@ void receiveMiShare(Print &log, FsVolume &volume) {
     BLEAdvertisementData advertisement;
     advertisement.setFlags(0x06);
     advertisement.setManufacturerData(BleAdvString(reinterpret_cast<const char *>(response), sizeof(response)));
-    advertiser->setAdvertisementData(advertisement);
-    advertiser->start();
+    if (!startAdvertisement(log, advertisement)) {
+        showScreen(Screen::Error, "Cannot accept offer");
+        startMiShareDiscovery(log);
+        return;
+    }
+    triedOffer = offer;
+    attemptedAt = millis();
     logHex(log, "MiShare: accept advert ", response, sizeof(response));
     log.printf("MiShare: accepted task %04x; waiting for hotspot\r\n", unsigned(offer.task));
 
@@ -295,57 +381,77 @@ void receiveMiShare(Print &log, FsVolume &volume) {
     log.printf("MiShare: target SSID \"%s\", channel hint %u\r\n",
                ssid, unsigned(offer.channel));
 
-    // Flush after every step: on a panic the USB CDC TX buffer is lost, so an
-    // unflushed line may not be the last one executed.
-    const auto step = [&log](const char *text) {
-        log.println(text);
-        log.flush();
-        delay(20);
-    };
-
-    step("MiShare: wifi step 1 persistent");
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    // Give the sender time to receive the acceptance and start its temporary AP.
+    constexpr uint32_t AcceptBroadcastMs = 2000;
+    delay(AcceptBroadcastMs);
+    log.println("MiShare: stopping BLE before Wi-Fi STA");
+    log.flush();
+    stopMiShareDiscovery();
+    const auto btState = esp_bt_controller_get_status();
+    log.printf("MiShare: Bluetooth state=%d, internal=%u\r\n",
+               int(btState), unsigned(esp_get_free_internal_heap_size()));
+    if (btState != ESP_BT_CONTROLLER_STATUS_IDLE) {
+        showScreen(Screen::Error, "Bluetooth stop failed");
+        return;
+    }
+#endif
     WiFi.persistent(false);
-    step("MiShare: wifi step 2 mode STA");
-    WiFi.mode(WIFI_STA);
-    step("MiShare: wifi step 3 autoReconnect false");
+    log.println("MiShare: starting Wi-Fi STA");
+    log.flush();
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    const bool staReady = WiFi.STA.begin();
+#else
+    const bool staReady = WiFi.mode(WIFI_STA);
+#endif
+    if (!staReady) {
+#ifndef MULTIDROP_NATIVE_AIRDROP
+        advertiser->stop();
+#endif
+        WiFi.mode(WIFI_OFF);
+        log.println("MiShare: Wi-Fi STA initialization failed");
+        showScreen(Screen::Error, "Wi-Fi STA failed");
+        startMiShareDiscovery(log);
+        return;
+    }
     WiFi.setAutoReconnect(false);
-    // NOTE: do not call WiFi.setSleep(false) here. On this core (ESP32-S3 +
-    // BLE advertising) esp_wifi_set_ps(WIFI_PS_NONE) panics.
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    // The controller is idle here, so the association can run without modem sleep.
+    const auto previousSleep = WiFi.getSleep();
+    log.printf("MiShare: Wi-Fi modem sleep off=%d\r\n", WiFi.setSleep(false));
+#endif
     disconnectReason.store(0);
-    step("MiShare: wifi step 4 event register");
     const auto event = WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
         disconnectReason.store(info.wifi_sta_disconnected.reason);
     }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-    step("MiShare: wifi step 5 event registered");
 
-    // List what the 2.4 GHz radio can actually see. A hidden phone AP shows up
-    // with an empty SSID, so also match on the channel hinted by the offer.
     showScreen(Screen::Connecting, "Scanning for phone AP");
+#ifndef MULTIDROP_NATIVE_AIRDROP
     // Give the phone a moment to bring its temporary AP up after the accept.
     delay(1500);
-    step("MiShare: wifi step 6 scan start");
-    const int networkCount = WiFi.scanNetworks(false, true);
-    log.printf("MiShare: wifi step 7 scan done %d, heap %u\r\n",
-               networkCount, unsigned(esp_get_free_heap_size()));
-    log.flush();
+#endif
     bool apSeen = false;
     int apChannel = offer.channel;
-    log.printf("MiShare: scan found %d networks\r\n", networkCount);
-    log.flush();
-    for (int i = 0; i < networkCount; ++i) {
-        const String seenSsid = WiFi.SSID(i);
-        const int seenChannel = WiFi.channel(i);
-        log.printf("MiShare:   \"%s\" ch %d rssi %d auth %d bssid %s\r\n",
-                   seenSsid.c_str(), seenChannel, int(WiFi.RSSI(i)),
-                   int(WiFi.encryptionType(i)), WiFi.BSSIDstr(i).c_str());
-        if (seenSsid == ssid) {
-            apSeen = true;
-            apChannel = seenChannel;
-        } else if (!seenSsid.length() && offer.channel > 0 && seenChannel == offer.channel) {
-            apSeen = true;
+    const auto scanForPhone = [&](const char *target) {
+        const int count = WiFi.scanNetworks(false, true, false, 150, 0, target);
+        log.printf("MiShare: %s scan result=%d\r\n", target ? "directed" : "2.4 GHz", count);
+        for (int i = 0; i < count && i <= UINT8_MAX; ++i) {
+            if (WiFi.SSID(i) == ssid) {
+                apSeen = true;
+                apChannel = WiFi.channel(i);
+                log.printf("MiShare: phone AP ch=%d RSSI=%d auth=%d bssid=%s\r\n",
+                           apChannel, int(WiFi.RSSI(i)), int(WiFi.encryptionType(i)),
+                           WiFi.BSSIDstr(i).c_str());
+                break;
+            }
         }
+        WiFi.scanDelete();
+    };
+    scanForPhone(nullptr);
+    if (!apSeen) {
+        // Probe for the exact SSID in case the AP is hidden or came up during the first scan.
+        scanForPhone(ssid);
     }
-    WiFi.scanDelete();
     if (offer.channel > 14) {
         log.println("MiShare: WARNING offer reports a 5 GHz channel; ESP32-S3 is 2.4 GHz only");
     }
@@ -357,6 +463,9 @@ void receiveMiShare(Print &log, FsVolume &volume) {
     uint32_t lastAttempt = started;
     uint8_t attempt = 0;
     uint8_t lastReason = 0;
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    uint8_t handshakeFailures = 0;
+#endif
     bool retry = false;
     wl_status_t lastStatus = WiFi.status();
     char detail[32];
@@ -367,6 +476,12 @@ void receiveMiShare(Print &log, FsVolume &volume) {
             lastReason = failure;
             retry = true;
             log.printf("MiShare: Wi-Fi disconnect reason %u\r\n", unsigned(failure));
+#ifdef MULTIDROP_NATIVE_AIRDROP
+            if (isHandshakeFailure(failure) && ++handshakeFailures == 2) {
+                log.println("MiShare: repeated hotspot handshake failure");
+                break;
+            }
+#endif
         }
         const auto current = WiFi.status();
         if (current != lastStatus) {
@@ -376,23 +491,41 @@ void receiveMiShare(Print &log, FsVolume &volume) {
         const uint32_t sinceAttempt = now - lastAttempt;
         if (attempt == 0 || (retry && sinceAttempt >= 1500) || sinceAttempt >= 10000) {
             const int channel = attempt == 0 && apChannel > 0 && apChannel <= 14 ? apChannel : 0;
-            log.printf("MiShare: calling WiFi.begin attempt %u, channel %d\r\n",
+            log.printf("MiShare: connecting attempt %u, channel %d\r\n",
                        unsigned(attempt + 1), channel);
             log.flush();
+            retry = false;
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+            if (!WiFi.STA.connect(ssid, reinterpret_cast<const char *>(password), channel, nullptr, false)) {
+                log.println("MiShare: Wi-Fi STA configuration failed");
+                retry = true;
+            } else {
+                const esp_err_t result = esp_wifi_connect();
+                log.printf("MiShare: esp_wifi_connect -> %s\r\n", esp_err_to_name(result));
+                retry = result != ESP_OK;
+            }
+#else
             const auto status = WiFi.begin(ssid, reinterpret_cast<const char *>(password), channel);
-            ++attempt;
             log.printf("MiShare: Wi-Fi attempt %u, channel %d, status %d\r\n",
-                       unsigned(attempt), channel, int(status));
+                       unsigned(attempt + 1), channel, int(status));
+#endif
+            ++attempt;
             snprintf(detail, sizeof(detail), "attempt %u ch %d%s", unsigned(attempt),
                      channel, apSeen ? "" : " ap not seen");
             showScreen(Screen::Connecting, detail);
             lastAttempt = now;
-            retry = false;
         }
         delay(100);
     }
     WiFi.removeEvent(event);
+#ifndef MULTIDROP_NATIVE_AIRDROP
+#if defined(CONFIG_NIMBLE_ENABLED)
+    if (WiFi.status() != WL_CONNECTED) {
+        log.printf("MiShare: accept advertising active=%d\r\n", advertiser->isAdvertising());
+    }
+#endif
     advertiser->stop();
+#endif
 
     if (WiFi.status() == WL_CONNECTED) {
         log.printf("MiShare: joined %s, ip=%s gw=%s mask=%s ch=%d rssi=%d\r\n",
@@ -442,14 +575,18 @@ void receiveMiShare(Print &log, FsVolume &volume) {
     } else {
         const char *reason = offer.channel > 14 ? "Phone reports a 5 GHz channel" :
                              lastReason == WIFI_REASON_NO_AP_FOUND ? "Phone hotspot not found" :
-                             lastReason == WIFI_REASON_AUTH_FAIL || lastReason == WIFI_REASON_HANDSHAKE_TIMEOUT ?
+                             isHandshakeFailure(lastReason) ?
                              "Hotspot authentication failed" : "Phone hotspot timed out";
         showScreen(Screen::Error, reason);
-        log.printf("MiShare: hotspot connection timed out (%s) apSeen=%d lastReason=%u\r\n",
-                   ssid, int(apSeen), unsigned(lastReason));
+        log.printf("MiShare: hotspot connection failed (%s) apSeen=%d lastReason=%u (%s)\r\n",
+                   ssid, int(apSeen), unsigned(lastReason), reason);
     }
     WiFi.setAutoReconnect(false);
     WiFi.disconnect(true);
+#ifdef MULTIDROP_NATIVE_AIRDROP
+    WiFi.mode(WIFI_OFF);
+    WiFi.setSleep(previousSleep);
+#endif
 #if MISHARE_WIFI_ONLY_TRANSFER
     BLEDevice::init(DeviceName);
 #endif

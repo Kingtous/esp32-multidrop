@@ -195,6 +195,7 @@ const AdArchiveSink archiveSink{beginArchive, writeArchive, finishArchive};
    away and coming back, and must not print a page of counters about a radio that is not
    running. */
 volatile bool radioOn = false;
+bool radioStopping = false;
 
 void diagnosticsTask(void *) {
     uint32_t lastStatus = millis() - 5000;
@@ -283,7 +284,7 @@ void diagnosticsTask(void *) {
          * That is a delay, not a fault -- it looks like the tile taking a long time to
          * appear and then working. */
         console->printf("AirDrop rx: data=%lu ucast=%lu svc=%lu adrp=%lu ns=%lu "
-                        "mdns=%lu icmp=%lu other=%lu act=%lu psf=%lu subskip=%lu "
+                        "mdns=%lu icmp=%lu other=%lu act=%lu psf=%lu mifSync=%lu subskip=%lu "
                         "gskip=%lu ch6src=%u\r\n",
                         static_cast<unsigned long>(linkDiagnostics.data_any),
                         static_cast<unsigned long>(linkDiagnostics.data_ucast),
@@ -295,6 +296,7 @@ void diagnosticsTask(void *) {
                         static_cast<unsigned long>(linkDiagnostics.v6_other),
                         static_cast<unsigned long>(linkDiagnostics.act),
                         static_cast<unsigned long>(linkDiagnostics.psf_seen),
+                        static_cast<unsigned long>(linkDiagnostics.mif_sync),
                         static_cast<unsigned long>(linkDiagnostics.psf_subtype_skip),
                         static_cast<unsigned long>(linkDiagnostics.gauge_skip),
                         unsigned(linkDiagnostics.ch6_src));
@@ -320,6 +322,9 @@ void diagnosticsTask(void *) {
 /* Bring the AirDrop radio up. Idempotent, because the mode manager calls it once per
  * cycle and a cycle that failed halfway must not leak a half-started link. */
 bool startAirDropRadio() {
+    if (radioStopping && !stopAirDropRadio()) {
+        return false;
+    }
     if (radioOn) {
         return true;
     }
@@ -339,11 +344,13 @@ bool startAirDropRadio() {
     const int listener = ad_begin("MultiDrop", 0);
     if (listener != 0) {
         console->printf("AirDrop: listener startup failed (%d)\r\n", listener);
-        awdl_end();
+        logMemory("listener failed");   /* the largest block is the number that matters */
+        radioStopping = awdl_end() != ESP_OK;
         return false;
     }
     radioOn = true;
     console->println("AirDrop: MultiDrop listening on AWDL");
+    logMemory("after listener");
     return true;
 }
 
@@ -355,12 +362,18 @@ bool startAirDropRadio() {
  * would be doing it on top of a link that never left, with the memory that decision assumed
  * still spoken for. A failed teardown is a skipped cycle, not a warning. */
 bool stopAirDropRadio() {
-    if (!radioOn) {
+    if (!radioOn && !radioStopping) {
         return true;
     }
+    radioStopping = true;
     radioOn = false;
     const int ad = ad_end();
+    if (ad != 0) {
+        console->printf("AirDrop: listener teardown pending (ad_end=%d)\r\n", ad);
+        return false;
+    }
     const esp_err_t awdl = awdl_end();
+    radioStopping = awdl != ESP_OK;
     console->printf("AirDrop: radio released (ad_end=%d awdl=%s, internal=%lu)\r\n",
                     ad, esp_err_to_name(awdl),
                     static_cast<unsigned long>(esp_get_free_internal_heap_size()));

@@ -142,7 +142,8 @@ struct AwdlDiag {
      These two split it. A badge that reports psf=0 forever has never had a chance to
      lock, and one that reports psf>0 with locked=0 has had the chance and lost it. */
   volatile uint32_t psf_seen;         /* PSF handed to the gauge (subtype 0)          */
-  volatile uint32_t psf_subtype_skip; /* sync frames dropped: subtype != 0            */
+  volatile uint32_t mif_sync;         /* MIF samples used when PSFs are absent */
+  volatile uint32_t psf_subtype_skip; /* sync frames withheld by the subtype policy */
   /* Where the ch6 availability mask came from: 0 none, 1 the elected peer's chanseq
      TLV, 2 the measured histogram fallback. A badge whose mask is always "measured" has
      never parsed a chanseq, which is a different failure from parsing one badly. */

@@ -512,6 +512,7 @@ static struct AwdlSrcTable g_srcs;
 // The AW-cycle gauge. Self-contained, dependency-free, and compiled unchanged into
 // tools/test-gauge.sh so it can be scored against a recorded trace on a laptop.
 static ga_t g_gauge;
+static uint32_t g_psf_preferred_since;
 
 // Find (or allocate) this sender's row. Eviction takes the stalest row, so an
 // active sender is never displaced. Caller holds g_mux.
@@ -651,9 +652,6 @@ static void handle_sync(const struct AwdlActionHdr *h, const struct AwdlSyncPara
   const uint16_t aw_seq_raw = sy->aw_seq;
 
   // 0 = PSF (periodic sync frame), 3 = MIF (master indication frame), -1 = neither.
-  // Only PSF reaches the PLL: everything else returns below, before the accumulation,
-  // which is also why a per-subtype breakdown of the innovation is structurally
-  // unreachable from here.
   const int si = (h->subtype == AWDL_SUBTYPE_PSF) ? 0
                : ((h->subtype == AWDL_SUBTYPE_MIF) ? 1 : -1);
 
@@ -703,12 +701,19 @@ static void handle_sync(const struct AwdlActionHdr *h, const struct AwdlSyncPara
   // fresh for the ESRC/MSTR lines.
   sp->last_ms = nowms;
 
-  // Only PSFs drive the gauge. There is no PSF-vs-MIF offset to correct for: measured
-  // across the two subtypes, the bias is -9us.
-  if (si != 0) { taskEXIT_CRITICAL(&g_mux); g_diag.sync_frames++;
-                 g_diag.psf_subtype_skip++; return; }
-
-  g_diag.psf_seen++;                    /* the gauge is about to be given a sample */
+  // Prefer PSFs. Some peers provide only MIFs on channel 6 for extended periods.
+  // Use their sync TLVs after a short PSF grace period so the gauge can acquire.
+  if (si == 0) {
+    g_psf_preferred_since = nowms;
+    g_diag.psf_seen++;
+  } else if (si == 1 && nowms - g_psf_preferred_since >= 3000) {
+    g_diag.mif_sync++;
+  } else {
+    taskEXIT_CRITICAL(&g_mux);
+    g_diag.sync_frames++;
+    g_diag.psf_subtype_skip++;
+    return;
+  }
   uint32_t gph = ga_on_frame(&g_gauge, src, rx_ts, phy_tx, aw_seq_raw);
   if (gph == GA_NONE) {                 // gauge not locked, stale, or this sender
     g_diag.gauge_skip++;                     // disagrees with the mesh right now
@@ -1846,6 +1851,9 @@ static esp_err_t awdl_netif_transmit(void *h, void *buffer, size_t len) {
   const uint8_t *e = (const uint8_t *)buffer;
   uint16_t ethertype = (e[12] << 8) | e[13];
   if (ethertype != 0x86dd) return ESP_OK;                 // v6-only interface
+  // The raw radio API rejects these group destinations. The discovery responder
+  // sends its mDNS replies through the separate unicast path.
+  if (e[0] & 1) return ESP_OK;
   int iplen = (int)len - 14;
   /* 1460, not 1500: build_awdl_data adds AWDL_TX_HEADROOM, and esp_wifi_80211_tx refuses
      the result over 1500. At the shipped MTU nothing reaches this, but a raised knob or a
@@ -1863,7 +1871,12 @@ static esp_err_t awdl_netif_transmit(void *h, void *buffer, size_t len) {
   const uint8_t retry_slot = (uint8_t)(seq & (NETIF_TX_RETRY_SLOTS - 1));
   g_retry_seq[retry_slot] = seq;
   g_retry_n[retry_slot] = 0;
-  const bool queued = xQueueSend(g_netif_txq, &tf, 0) == pdTRUE;
+  const uint8_t *ip = e + 14;
+  // A new connection has only a short time to establish. Pending resets and
+  // other frames from earlier connections can wait behind its SYN-ACK.
+  const bool synAck = iplen >= 60 && ip[6] == 6 && (ip[53] & 0x16) == 0x12;
+  const bool queued = (synAck ? xQueueSendToFront(g_netif_txq, &tf, 0)
+                              : xQueueSend(g_netif_txq, &tf, 0)) == pdTRUE;
   if (!queued) g_diag.netif_txq_drop++;
   // T = lwIP generated this packet; rc reports queue admission, NOT on-air delivery.
   trace_ip('T', e, e + 14, (size_t)iplen, queued ? ESP_OK : ESP_ERR_NO_MEM);
@@ -1918,6 +1931,12 @@ static void awdl_netif_flush_tx(int budget, int64_t deadline_us) {
        netif_tx_sent counts what the driver ACCEPTED;
        netif_tx_err counts what it refused, with the last reason. */
     esp_err_t te = esp_wifi_80211_tx(WIFI_IF_AP, tf.buf, tf.len, true);
+    // Record SYN/SYN-ACK submission after the window wait, without tracing every reset again.
+    const uint8_t *ip = tf.buf + AWDL_TX_HEADROOM;
+    const size_t iplen = tf.len - AWDL_TX_HEADROOM;
+    if (iplen >= 60 && ip[6] == 6 && (ip[53] & 0x02)) {
+      trace_ip('W', tf.buf + 4, ip, iplen, te);
+    }
     if (te == ESP_OK) g_diag.netif_tx_sent++;
     else {
       netif_inflight_done(seq);          // refused injections receive no completion callback
@@ -2434,6 +2453,7 @@ uint32_t awdl_cadence_stack_free_words(void) {
  * choice for a project's own firmware and an indefensible one for a library, because a
  * user's boot is not ours to end. */
 esp_err_t awdl_begin(void) {
+  g_psf_preferred_since = millis();
   esp_err_t e;
 
   awdl_ring_init(&g_ring_cur, RING_SLOTS);

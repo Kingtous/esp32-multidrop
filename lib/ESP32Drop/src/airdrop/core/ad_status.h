@@ -29,6 +29,7 @@ struct AdStatus {
 
   /* --- a transfer in flight ------------------------------------------------------- */
   bool     rx_active;
+  bool     upload_active;     /* remains true until the upload and its reply finish */
   uint32_t rx_bytes;        /* compressed bytes received so far                      */
   uint32_t rx_total;        /* the size the sender declared (TotalBytes), 0 if silent.
                                A FILE size, not a body length -- the body is the
