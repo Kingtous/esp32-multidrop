@@ -1,4 +1,5 @@
 #include "raw_sd.h"
+#include "boot_play.h"
 #include <USB.h>
 #include <USBMSC.h>
 #include <Adafruit_ST7789.h>
@@ -42,6 +43,11 @@ TaskHandle_t reader;
 SemaphoreHandle_t done;
 uint32_t target, previousEnd, hits, calls, slowest, readTime, writeTime, writeCalls;
 bool pending, ready;
+Playground play;
+uint16_t rx[56], tx[56];
+portMUX_TYPE statsLock = portMUX_INITIALIZER_UNLOCKED;
+uint32_t windowReads, windowHits, windowReadTime, windowWrites, windowWriteTime;
+unsigned readUs, writeUs, hitPercent;
 
 void prefetch(void *) {
     for (;;) {
@@ -79,6 +85,16 @@ int32_t io(uint32_t lba, uint32_t offset, uint8_t *data, uint32_t size, bool wri
         n = RawSD::transfer(lba, offset, data, size, write);
     }
     uint32_t taken = micros() - begin;
+    portENTER_CRITICAL(&statsLock);
+    if (write) {
+        windowWrites++;
+        windowWriteTime+=taken;
+    } else {
+        windowReads++;
+        windowHits+=hit;
+        windowReadTime+=taken;
+    }
+    portEXIT_CRITICAL(&statsLock);
     slowest = std::max(slowest,taken);
     if (write) { writeTime += taken; ++writeCalls; }
     else { readTime += taken; ++calls; }
@@ -105,8 +121,87 @@ void label(int x, int y, const char *s, uint16_t color, int scale = 2) {
 
 uint64_t fedBytes = 0;
 
+void heart(int x, int y, uint16_t color) {
+    frame.fillCircle(x-3,y,3,color);
+    frame.fillCircle(x+3,y,3,color);
+    frame.fillTriangle(x-6,y+1,x+6,y+1,x,y+8,color);
+}
+
+void dashboard() {
+    char s[48];
+    frame.fillScreen(night);
+    snprintf(s,sizeof s,"R %4u",unsigned(rx[55]));
+    label(7,6,s,mint);
+    snprintf(s,sizeof s,"W %4u",unsigned(tx[55]));
+    label(90,6,s,pink);
+    label(188,10,"KiB/s",cream,1);
+    frame.fillRoundRect(5,26,230,48,6,0x2128);
+    for (int y : {31,50,69}) frame.drawFastHLine(10,y,220,0x31eb);
+    for (int i=1;i<56;i++) {
+        int x=10+i*4;
+        for (auto data : {rx,tx}) {
+            int a=std::min(37,int(data[i-1])*37/1188);
+            int b=std::min(37,int(data[i])*37/1188);
+            if (a || b) frame.drawLine(x-4,69-a,x,69-b,data==rx?mint:pink);
+        }
+    }
+    unsigned load=std::min(100u,(rx[55]+tx[55])*100u/1188);
+    snprintf(s,sizeof s,"USB %3u%%   PREFETCH %3u%%",load,hitPercent);
+    label(9,81,s,cream,1);
+    snprintf(s,sizeof s,"I/O AVG   R %u   W %u us",readUs,writeUs);
+    label(9,97,s,cream,1);
+    snprintf(s,sizeof s,"FED %llu MiB",fedBytes>>20);
+    label(9,116,s,pink,1);
+    label(152,116,"TAP > MOCHI",mint,1);
+}
+
+void fishing(uint32_t now) {
+    frame.fillScreen(night);
+    char line[40];
+    snprintf(line,sizeof line,"COMBO %02u     BEST %02u",play.streak,play.best);
+    label(49,8,line,cream,1);
+    frame.fillRoundRect(7,51,226,54,9,0x11ab);
+    frame.fillRoundRect(96,51,49,54,6,0x23d1);
+    frame.drawRoundRect(96,51,49,54,6,mint);
+    for (int x=10;x<232;x+=3)
+        frame.fillCircle(x,57+int(2*sinf(x*.15f+now*.004f)),1,0x65db);
+    for (int i=0;i<9;i++)
+        frame.drawCircle(16+i*26,97-((now/48+i*13)%33),1+i%3,0x5536);
+    frame.fillTriangle(113,45,127,45,120,52,mint);
+    int x=play.fishX(now), y=79+int(3*sinf(now*.009f));
+    int d=play.fishX(now+10)>=x?1:-1;
+    frame.fillTriangle(x-5*d,y,x-13*d,y-6,x-13*d,y+6,0xfca8);
+    frame.fillRoundRect(x-8,y-6,17,13,6,0xff28);
+    frame.fillCircle(x+4*d,y-1,2,night);
+    frame.drawFastVLine(x-2*d,y-4,8,cream);
+    if (play.feedback) {
+        label(78,24,play.caught?"YUMMY!":"MISS...",play.caught?pink:cream);
+        if (play.caught) heart(169,29,pink);
+    } else label(58,29,"RELEASE IN THE GREEN",mint,1);
+    label(10,116,"TAP: CATCH",cream,1);
+    label(155,116,"HOLD: EXIT",pink,1);
+}
+
+void sampleGraph(uint32_t r,uint32_t w,uint32_t elapsed) {
+    if (!elapsed) return;
+    memmove(rx,rx+1,sizeof(rx)-sizeof(rx[0]));
+    memmove(tx,tx+1,sizeof(tx)-sizeof(tx[0]));
+    rx[55]=uint64_t(r)*1000/elapsed/1024;
+    tx[55]=uint64_t(w)*1000/elapsed/1024;
+    portENTER_CRITICAL(&statsLock);
+    if (windowReads) {
+        hitPercent=windowHits*100/windowReads;
+        readUs=windowReadTime/windowReads;
+    }
+    if (windowWrites) writeUs=windowWriteTime/windowWrites;
+    windowReads=windowHits=windowReadTime=windowWrites=windowWriteTime=0;
+    portEXIT_CRITICAL(&statsLock);
+}
+
 void cat(uint32_t t, bool busy, bool eating, bool asleep, bool sad) {
+    bool joy=play.happy && !sad && !asleep;
     int y = 37 + int((busy?3:2)*sinf(t/(busy?85.f:470.f)));
+    if (joy) y-=int(9*fabsf(sinf(t/130.f)));
     frame.fillRoundRect(12,100,90,15,7,0x2929);
     for (int k=0;k<6;k++) {
         int sx=6+(k*37)%102, sy=8+(k*47)%113;
@@ -123,7 +218,8 @@ void cat(uint32_t t, bool busy, bool eating, bool asleep, bool sad) {
     frame.fillRoundRect(14,y,84,61,21,cream);
     for (int x : {35, 77}) {
         frame.fillRoundRect(x-10,y+35,19,7,3,pink);
-        if (asleep || t%3550 < 150) frame.fillRect(x-6,y+27,12,3,night);
+        if (joy) heart(x,y+22,0xe26e);
+        else if (asleep || t%3550 < 150) frame.fillRect(x-6,y+27,12,3,night);
         else if (sad) label(x-5,y+17,"x",night);
         else {
             x+=busy?3:int(2*sinf(t/920.f));
@@ -157,6 +253,9 @@ void cat(uint32_t t, bool busy, bool eating, bool asleep, bool sad) {
         frame.fillRoundRect(57,y-19,14,9,4,mint);
     }
     if (fedBytes >= 128*1024*1024) label(4,6,"*",cream);
+    if (joy) {
+        for (int i=0;i<3;i++) heart(12+i*43,28-int(((t-play.action)/30+i*9)%24),pink);
+    }
     if (asleep) label(98,y-12,"z",mint);
 }
 
@@ -164,18 +263,29 @@ void draw(uint32_t now, bool busy, bool eating, uint32_t rate) {
     bool asleep = ejected.load();
     const char *error = fault ? fault : ioError.load() ? "I/O ERROR" : nullptr;
     busy = busy && !asleep && !error;
+    if (!asleep && !error && play.page!=Page::Pet) {
+        if (play.page==Page::Stats) dashboard();
+        else fishing(now);
+        lcd.drawRGBBitmap(0,0,frame.getBuffer(),240,135);
+        return;
+    }
     uint16_t accent = error || (busy && eating) ? pink : mint;
     frame.fillScreen(night);
     cat(now, busy, eating, asleep, error);
     frame.fillRoundRect(112,10,122,115,12,0x2128);
     label(119,20,asleep?"MOCHI  /  ALBUM":"MOCHI  /  USB",accent,1);
-    label(116,44,error ? error : asleep ? "NAP TIME" : !busy ? "READY" :
+    label(116,44,error ? error : asleep ? "NAP TIME" : play.happy ? "PURRR!" : !busy ? "READY" :
           eating ? "WRITING" : "READING",cream);
     char detail[32];
     if (error) strcpy(detail, "Check card / USB");
     else if (asleep) strcpy(detail, "JPG in /MOCHI");
     else if (busy) snprintf(detail,sizeof detail,"%lu KiB/s", (unsigned long)(rate/1024));
     else snprintf(detail,sizeof detail,"%.1f GiB total", RawSD::card.csd.capacity/2097152.0);
+    if (!busy && !asleep && !error) {
+        if (play.happy) strcpy(detail,"<3  THANK YOU!");
+        else if (now/3500%3==1) strcpy(detail,"TAP: I/O   x2: PET");
+        else if (now/3500%3==2) strcpy(detail,"HOLD: FISHING");
+    }
     label(116,72,detail,accent,1);
     for (int i=0;i<9;i++) {
         int phase = (now/90)%9;
@@ -424,6 +534,7 @@ void loop() {
     bool powerOnly = !seenHost && now-bootTime>7000;
     if (elapsed >= 400 || (ejected && !localMode && !ioError)) {
         uint32_t r = reads.exchange(0), w = writes.exchange(0);
+        sampleGraph(r,w,elapsed);
         fedBytes += w;
         if (w) lastMeal=now;
         busy = r || w;
@@ -445,15 +556,24 @@ void loop() {
         }
     }
     checkpoint(false);
+    static uint32_t simulatedStart;
+    static bool simulated;
     if (console.available()) {
         int c=console.read();
+        if (c=='[') { simulated=true; simulatedStart=now; }
+        if (c==']') simulated=false;
+        if (c=='p') console.printf("page=%d joy=%d combo=%u best=%u rx=%u tx=%u hit=%u rUs=%u wUs=%u\n",
+            int(play.page),play.happy,play.streak,play.best,rx[55],tx[55],hitPercent,readUs,writeUs);
         if (c=='?') console.printf("fed=%llu saved=%llu local=%d slides=%lu ap=%d heap=%u err=%s\n",
             fedBytes,savedBytes,localMode,(unsigned long)slides,hotspot,ESP.getFreeHeap(),fault?fault:ioError?"io":"none");
         if (c=='i') {
-            std::lock_guard<std::mutex> lock(owner);
-            console.printf("reads=%u hits=%u avgReadUs=%u writes=%u avgWriteUs=%u maxUs=%u\n",
-                           calls,hits,calls?readTime/calls:0,writeCalls,writeCalls?writeTime/writeCalls:0,slowest);
+            std::unique_lock<std::mutex> lock(owner, std::try_to_lock);
+            if (!lock.owns_lock()) return;
+            uint32_t r=calls, h=hits, rt=readTime, w=writeCalls, wt=writeTime, peak=slowest;
             calls=hits=readTime=writeCalls=writeTime=slowest=0;
+            lock.unlock();
+            console.printf("reads=%u hits=%u avgReadUs=%u writes=%u avgWriteUs=%u maxUs=%u\n",
+                           r,h,r?rt/r:0,w,w?wt/w:0,peak);
         }
         if (c=='t' && hotspot && !testing.exchange(true)) {
             if (xTaskCreate(probeServer,"http-test",6144,nullptr,1,nullptr)!=pdPASS) testing=false;
@@ -464,10 +584,12 @@ void loop() {
         localLoop(now);
         return;
     }
+    if (now-simulatedStart>1800) simulated=false;
+    if (!fault && !ioError && !ejected) play.tick(now,simulated || !digitalRead(0));
     static uint32_t lastFrame;
     static bool wasBusy;
     if (frame.getBuffer() && (!lastFrame || busy != wasBusy ||
-        now-lastFrame >= (busy ? 48u : 70u))) {
+        now-lastFrame >= (play.page==Page::Fishing ? 32u : play.happy || busy ? 48u : 70u))) {
         draw(now,busy,eating,rate);
         lastFrame = now;
         wasBusy = busy;
