@@ -3,9 +3,30 @@
 #include <USBMSC.h>
 #include <Adafruit_ST7789.h>
 #include <atomic>
+#include <mutex>
 #include <soc/soc_memory_types.h>
 
+#include "card_blocks.h"
+#include "wlan_files.h"
+#include <Preferences.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <esp_jpg_decode.h>
+#include <qrcode.h>
+
 namespace {
+USBCDC console;
+Preferences pet;
+CardBlocks blocks;
+FsVolume album;
+bool savedOK, localMode, hotspot;
+uint64_t savedBytes;
+uint32_t lastSave, lastMeal, slides, bootTime;
+char ssid[18], wifiKey[13], pinCode[9];
+
+std::atomic<bool> seenHost{false};
+std::mutex owner;
+
 USBMSC disk;
 Adafruit_ST7789 lcd(&SPI, 10, 8, 9);
 GFXcanvas16 frame(240, 135);
@@ -13,11 +34,43 @@ std::atomic<uint32_t> reads{0}, writes{0};
 std::atomic<bool> ejected{false}, ioError{false};
 const char *fault = nullptr;
 
+// Only the MSC callback schedules reads. Drain the single outstanding DMA
+// before every other card operation, especially writes and ownership changes.
+constexpr uint32_t chunk = 4096;
+DMA_ATTR uint8_t ahead[chunk];
+TaskHandle_t reader;
+SemaphoreHandle_t done;
+uint32_t target, previousEnd, hits, calls, slowest, readTime, writeTime, writeCalls;
+bool pending, ready;
+
+void prefetch(void *) {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        ready = sdmmc_read_sectors(&RawSD::card, ahead, target, chunk/512) == ESP_OK;
+        xSemaphoreGive(done);
+    }
+}
+
+bool drain() {
+    if (!pending) return false;
+    xSemaphoreTake(done, portMAX_DELAY);
+    pending = false;
+    return ready;
+}
+
 int32_t io(uint32_t lba, uint32_t offset, uint8_t *data, uint32_t size, bool write) {
+    std::lock_guard<std::mutex> lock(owner);
+    seenHost = true;
     if (ejected.load()) return -1;
+    uint32_t begin = micros();
+    bool hit = drain() && !write && !offset && size == chunk && lba == target;
     // TinyUSB usually hands us an aligned 4 KiB DMA-capable buffer.
     int32_t n;
-    if (offset == 0 && size && size % 512 == 0 && !(uintptr_t(data) & 3) &&
+    if (hit) {
+        memcpy(data, ahead, chunk);
+        hits++;
+        n = chunk;
+    } else if (offset == 0 && size && size % 512 == 0 && !(uintptr_t(data) & 3) &&
         esp_ptr_dma_capable(data) && uint64_t(lba) + size/512 <= RawSD::card.csd.capacity) {
         auto status = write ? sdmmc_write_sectors(&RawSD::card,data,lba,size/512)
                             : sdmmc_read_sectors(&RawSD::card,data,lba,size/512);
@@ -25,6 +78,18 @@ int32_t io(uint32_t lba, uint32_t offset, uint8_t *data, uint32_t size, bool wri
     } else {
         n = RawSD::transfer(lba, offset, data, size, write);
     }
+    uint32_t taken = micros() - begin;
+    slowest = std::max(slowest,taken);
+    if (write) { writeTime += taken; ++writeCalls; }
+    else { readTime += taken; ++calls; }
+    if (reader && !write && !offset && n == chunk) {
+        if (previousEnd && lba == previousEnd && uint64_t(lba)+2*chunk/512 <= RawSD::card.csd.capacity) {
+            target = lba + chunk/512;
+            pending = true;
+            xTaskNotifyGive(reader);
+        }
+        previousEnd = lba + chunk/512;
+    } else previousEnd = 0;
     if (n < 0) ioError = true;
     else (write ? writes : reads).fetch_add(n, std::memory_order_relaxed);
     return n;
@@ -41,7 +106,16 @@ void label(int x, int y, const char *s, uint16_t color, int scale = 2) {
 uint64_t fedBytes = 0;
 
 void cat(uint32_t t, bool busy, bool eating, bool asleep, bool sad) {
-    int y = 38 + (busy ? (t/125 % 2)*4 : (t/950 % 2)*2);
+    int y = 37 + int((busy?3:2)*sinf(t/(busy?85.f:470.f)));
+    frame.fillRoundRect(12,100,90,15,7,0x2929);
+    for (int k=0;k<6;k++) {
+        int sx=6+(k*37)%102, sy=8+(k*47)%113;
+        int r=(t/370+k)%3;
+        frame.drawFastHLine(sx-r,sy,2*r+1,0x8496);
+        frame.drawFastVLine(sx,sy-r,2*r+1,0x8496);
+    }
+    for (int i=0;i<25;i++)
+        frame.fillCircle(89+i/2,92-i+int(sinf(t/350.f)*i/4),5,i<18?cream:0xf52e);
     for (int x : {18, 70}) {
         frame.fillTriangle(x,y+12,x+4,y-19,x+25,y+6,cream);
         frame.fillTriangle(x+5,y+5,x+7,y-10,x+18,y+5,pink);
@@ -52,18 +126,26 @@ void cat(uint32_t t, bool busy, bool eating, bool asleep, bool sad) {
         if (asleep || t%3550 < 150) frame.fillRect(x-6,y+27,12,3,night);
         else if (sad) label(x-5,y+17,"x",night);
         else {
-            frame.fillRoundRect(x-4,y+17,9,15,4,night);
+            x+=busy?3:int(2*sinf(t/920.f));
+            frame.fillRoundRect(x-5,y+16,11,16,5,night);
+            frame.fillCircle(x+2,y+28,1,0x8cbe);
             frame.fillRect(x-2,y+19,3,4,cream);
         }
     }
-    if (busy && eating && t/200%2) frame.fillCircle(56,y+40,7,night);
+    frame.fillTriangle(53,y+32,59,y+32,56,y+35,0xf36e);
+    if (busy && eating) {
+        frame.fillCircle(56,y+41,6,night);
+        frame.fillCircle(56,y+44,3,pink);
+        int dx=54-int(t%600)*54/600;
+        frame.fillCircle(56+dx,y+41-int(6*sinf(dx/17.f)),4,0xfce0);
+    }
     else label(51,y+30,sad ? "^" : "w",night);
     for (int x : {24,68}) {
         int paw = y+53 + (busy && (t/125+x/40)%2 ? 5 : 0);
         frame.fillRoundRect(x,paw,21,14,6,night);
         frame.fillRoundRect(x+2,paw+2,17,11,5,cream);
     }
-    // One new accessory per feeding milestone, reset on power loss.
+    // One new accessory per feeding milestone, saved in NVS.
     if (fedBytes >= 1024*1024) {
         frame.fillTriangle(68,y-6,68,y+10,81,y+2,pink);
         frame.fillTriangle(92,y-6,92,y+10,79,y+2,pink);
@@ -85,12 +167,13 @@ void draw(uint32_t now, bool busy, bool eating, uint32_t rate) {
     uint16_t accent = error || (busy && eating) ? pink : mint;
     frame.fillScreen(night);
     cat(now, busy, eating, asleep, error);
-    label(116,19,"M O C H I   /   USB",accent,1);
-    label(116,44,error ? error : asleep ? "EJECTED" : !busy ? "READY" :
+    frame.fillRoundRect(112,10,122,115,12,0x2128);
+    label(119,20,asleep?"MOCHI  /  ALBUM":"MOCHI  /  USB",accent,1);
+    label(116,44,error ? error : asleep ? "NAP TIME" : !busy ? "READY" :
           eating ? "WRITING" : "READING",cream);
     char detail[32];
     if (error) strcpy(detail, "Check card / USB");
-    else if (asleep) strcpy(detail, "Bye, friend!");
+    else if (asleep) strcpy(detail, "JPG in /MOCHI");
     else if (busy) snprintf(detail,sizeof detail,"%lu KiB/s", (unsigned long)(rate/1024));
     else snprintf(detail,sizeof detail,"%.1f GiB total", RawSD::card.csd.capacity/2097152.0);
     label(116,72,detail,accent,1);
@@ -99,11 +182,191 @@ void draw(uint32_t now, bool busy, bool eating, uint32_t rate) {
         bool lit = busy && i == (eating ? 8-phase : phase);
         frame.fillRoundRect(116+i*12,96,8,6,2,lit ? accent : 0x31eb);
     }
+    char level[24];
+    snprintf(level,sizeof level,"LV.%d  %llu MiB",1+(fedBytes>>20>=1)+(fedBytes>>20>=16)+(fedBytes>>20>=128),fedBytes>>20);
+    label(119,109,!savedOK?"SAVE ERROR":asleep?"BOOT > WI-FI":level,cream,1);
     lcd.drawRGBBitmap(0,0,frame.getBuffer(),240,135);
 }
 }
 
+namespace {
+void checkpoint(bool force) {
+    uint32_t t = millis();
+    if (fedBytes == savedBytes || (!force && t-lastSave < 5000)) return;
+    if (!force && t-lastMeal < 1500 && t-lastSave < 30000) return;
+    lastSave = t;
+    savedOK = pet.putULong64("fed", fedBytes) == sizeof(fedBytes);
+    if (savedOK) savedBytes = fedBytes;
+}
+
+struct Photo {
+    FsFile file;
+    int width = 0, height = 0, dw = 0, dh = 0;
+};
+
+size_t readJpeg(void *ctx, size_t pos, uint8_t *buf, size_t n) {
+    auto &f = static_cast<Photo *>(ctx)->file;
+    if (pos >= f.fileSize()) return 0;
+    n = std::min<size_t>(n, f.fileSize()-pos);
+    if (!buf) return f.seekSet(pos+n) ? n : 0;
+    if (f.curPosition() != pos && !f.seekSet(pos)) return 0;
+    int got = f.read(buf,n);
+    return got < 0 ? 0 : got;
+}
+
+bool paintJpeg(void *ctx, uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t *rgb) {
+    auto &p = *static_cast<Photo *>(ctx);
+    if (!rgb) {
+        if (p.width) return true;
+        if (!w || !h || w > 8192 || h > 8192 || uint32_t(w)*h > 24000000) return false;
+        p.width = w;
+        p.height = h;
+        float scale = std::min(240.f/w,135.f/h);
+        p.dw = std::max(1,int(w*scale));
+        p.dh = std::max(1,int(h*scale));
+        return true;
+    }
+    if (!p.width || x+w>p.width || y+h>p.height) return false;
+    // Map each output pixel to its source MCU, including partially filled edges.
+    for (int j=(y*p.dh+p.height-1)/p.height; j*p.height<(y+h)*p.dh; ++j) {
+        for (int i=(x*p.dw+p.width-1)/p.width; i*p.width<(x+w)*p.dw; ++i) {
+            auto c = rgb+3*((j*p.height/p.dh-y)*w+i*p.width/p.dw-x);
+            frame.drawPixel((240-p.dw)/2+i,(135-p.dh)/2+j,lcd.color565(c[0],c[1],c[2]));
+        }
+    }
+    return true;
+}
+
+bool nextSlide() {
+    static FsFile dir;
+    if (!dir) dir = album.open("/MOCHI",O_RDONLY);
+    if (!dir || !dir.isDir()) return false;
+    bool wrapped = false;
+    for (int count=0;count<128;count++) {
+        Photo p;
+        if (!p.file.openNext(&dir,O_RDONLY)) {
+            if (wrapped) break;
+            dir.rewind();
+            wrapped = true;
+            continue;
+        }
+        char name[256] = {};
+        p.file.getName(name,sizeof(name));
+        String path(name);
+        path.toLowerCase();
+        bool jpeg = !p.file.isDir() && name[0]!='.' && (path.endsWith(".jpg") || path.endsWith(".jpeg"));
+        bool ok = false;
+        if (jpeg && p.file.fileSize() <= 12*1024*1024) {
+            frame.fillScreen(night);
+            ok = esp_jpg_decode(p.file.fileSize(), JPG_SCALE_NONE, readJpeg, paintJpeg, &p)==ESP_OK && p.width;
+        }
+        p.file.close();
+        if (ok) {
+            lcd.drawRGBBitmap(0,0,frame.getBuffer(),240,135);
+            ++slides;
+            return true;
+        }
+        delay(1);
+        if (jpeg) break;
+    }
+    return false;
+}
+
+void qr(esp_qrcode_handle_t code) {
+    int n=esp_qrcode_get_size(code), size=130/(n+8);
+    int margin=(134-n*size)/2;
+    frame.fillRect(0,0,134,135,0xffff);
+    for (int y=0;y<n;y++) for (int x=0;x<n;x++)
+        if (esp_qrcode_get_module(code,x,y))
+            frame.fillRect(margin+x*size,margin+y*size,size,size,0);
+}
+
+void showNetwork(bool joined) {
+    frame.fillScreen(night);
+    char text[100];
+    if (joined) strcpy(text,"http://192.168.4.1/");
+    else snprintf(text,sizeof text,"WIFI:T:WPA;S:%s;P:%s;;",ssid,wifiKey);
+    auto cfg=ESP_QRCODE_CONFIG_DEFAULT();
+    cfg.display_func=qr;
+    esp_qrcode_generate(&cfg,text);
+    label(140,10,joined ? "02 / OPEN" : "01 / JOIN",mint,1);
+    label(140,32,ssid,cream,1);
+    label(140,48,wifiKey,pink,1);
+    label(140,73,"192.168.4.1",mint,1);
+    label(140,90,"Login: tk",cream,1);
+    label(140,106,pinCode,pink,1);
+    lcd.drawRGBBitmap(0,0,frame.getBuffer(),240,135);
+}
+
+void startHotspot() {
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_AP);
+    snprintf(ssid,sizeof ssid,"Mochi-%04X",unsigned(ESP.getEfuseMac()&0xffff));
+    snprintf(wifiKey,sizeof wifiKey,"%08X%04X",unsigned(esp_random()),unsigned(esp_random()&65535));
+    snprintf(pinCode,sizeof pinCode,"%08u",unsigned(esp_random()%100000000));
+    if (!WiFi.softAP(ssid,wifiKey,1,false,1)) {
+        WiFi.mode(WIFI_OFF);
+        fault="AP ERROR";
+        return;
+    }
+    startMochiFiles(album,console,pinCode);
+    hotspot=true;
+    showNetwork(false);
+}
+
+// Probe authentication through the AP interface without joining another network.
+std::atomic<bool> testing{false};
+void probeServer(void *) {
+    int status[2]={};
+    for (int i=0;i<2;i++) {
+        WiFiClient client;
+        HTTPClient request;
+        request.setTimeout(4000);
+        request.begin(client,"http://192.168.4.1/");
+        if (i) request.setAuthorization("tk",pinCode);
+        status[i]=request.GET();
+        request.end();
+    }
+    console.printf("guest=%d login=%d\n",status[0],status[1]);
+    testing=false;
+    vTaskDelete(nullptr);
+}
+
+void localLoop(uint32_t now) {
+    static bool joined;
+    static uint32_t nextPhoto;
+    static bool photo;
+    if (hotspot) {
+        pollMochiFiles();
+        bool connected = WiFi.softAPgetStationNum()>0;
+        if (connected!=joined) showNetwork(joined=connected);
+        delay(2);
+        return;
+    }
+    if (!digitalRead(0)) {
+        delay(60);
+        if (!digitalRead(0)) startHotspot();
+        return;
+    }
+    if (!nextPhoto || int32_t(now-nextPhoto)>=0) {
+        photo=nextSlide();
+        nextPhoto=millis()+(photo?7000:2000);
+    }
+    if (!photo) draw(now,false,false,0);
+    delay(photo?20:80);
+}
+}
+
+void mochiUploaded(size_t bytes) {
+    fedBytes+=bytes;
+    checkpoint(true);
+}
+
 void setup() {
+    pinMode(0,INPUT_PULLUP);
+    console.begin(115200);
+    savedOK=pet.begin("mochi",false);
+    if (savedOK) fedBytes=savedBytes=pet.getULong64("fed",0);
     pinMode(7,OUTPUT);
     digitalWrite(7,LOW);
     SPI.begin(12,-1,11,10);
@@ -121,6 +384,9 @@ void setup() {
         fault = "CHECK SD";
         return;
     }
+    done = xSemaphoreCreateBinary();
+    if (done && xTaskCreatePinnedToCore(prefetch,"sd-ahead",4096,nullptr,4,&reader,1)!=pdPASS)
+        reader = nullptr;
     disk.vendorID("GEEK");
     disk.productID("Mochi microSD");
     disk.productRevision("1.0");
@@ -132,6 +398,9 @@ void setup() {
     });
     disk.onStartStop([](uint8_t, bool start, bool loadEject) {
         if (loadEject) {
+            std::lock_guard<std::mutex> lock(owner);
+            seenHost = true;
+            if (start && ejected.load()) return false;
             ejected = !start;
             disk.mediaPresent(start);
         }
@@ -143,6 +412,7 @@ void setup() {
         return;
     }
     disk.mediaPresent(true);
+    bootTime=millis();
     if (!USB.begin()) fault = "USB ERROR";
 }
 
@@ -150,18 +420,54 @@ void loop() {
     static uint32_t sample, rate;
     static bool busy, eating;
     uint32_t now = millis(), elapsed = now - sample;
-    if (elapsed >= 400) {
+    if (USB) seenHost=true;
+    bool powerOnly = !seenHost && now-bootTime>7000;
+    if (elapsed >= 400 || (ejected && !localMode && !ioError)) {
         uint32_t r = reads.exchange(0), w = writes.exchange(0);
         fedBytes += w;
+        if (w) lastMeal=now;
         busy = r || w;
         eating = w > 0;
-        rate = uint64_t(eating ? w : r)*1000/elapsed;
+        rate = elapsed ? uint64_t(eating ? w : r)*1000/elapsed : 0;
         sample = now;
+    }
+    if (!fault && !ioError && !localMode && (ejected || powerOnly)) {
+        std::lock_guard<std::mutex> lock(owner);
+        if (ejected || !seenHost) {
+            drain();
+            ejected=true;
+            disk.mediaPresent(false);
+            fedBytes+=writes.exchange(0);
+            checkpoint(true);
+            localMode=true;
+            if (!album.begin(&blocks,false,1) && !album.begin(&blocks,false,0)) fault="CHECK FS";
+            else if (!seenHost) startHotspot();
+        }
+    }
+    checkpoint(false);
+    if (console.available()) {
+        int c=console.read();
+        if (c=='?') console.printf("fed=%llu saved=%llu local=%d slides=%lu ap=%d heap=%u err=%s\n",
+            fedBytes,savedBytes,localMode,(unsigned long)slides,hotspot,ESP.getFreeHeap(),fault?fault:ioError?"io":"none");
+        if (c=='i') {
+            std::lock_guard<std::mutex> lock(owner);
+            console.printf("reads=%u hits=%u avgReadUs=%u writes=%u avgWriteUs=%u maxUs=%u\n",
+                           calls,hits,calls?readTime/calls:0,writeCalls,writeCalls?writeTime/writeCalls:0,slowest);
+            calls=hits=readTime=writeCalls=writeTime=slowest=0;
+        }
+        if (c=='t' && hotspot && !testing.exchange(true)) {
+            if (xTaskCreate(probeServer,"http-test",6144,nullptr,1,nullptr)!=pdPASS) testing=false;
+        }
+        if (c=='a' && localMode && !fault && !hotspot) startHotspot();
+    }
+    if (localMode && !fault) {
+        localLoop(now);
+        return;
     }
     static uint32_t lastFrame;
     static bool wasBusy;
     if (frame.getBuffer() && (!lastFrame || busy != wasBusy ||
-        now-lastFrame >= (busy ? 90u : 140u))) {
+        now-lastFrame >= (busy ? 48u : 70u))) {
         draw(now,busy,eating,rate);
         lastFrame = now;
         wasBusy = busy;

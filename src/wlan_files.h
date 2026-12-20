@@ -9,3 +9,9 @@ void applyWlanSettings();
 void showUsbFileAccess();
 void pauseWlanFiles();
 void pollWlanFiles();
+
+#ifdef MOCHI_USB
+void startMochiFiles(FsVolume &files, Print &log, const char *code);
+void pollMochiFiles();
+void mochiUploaded(size_t bytes);
+#endif

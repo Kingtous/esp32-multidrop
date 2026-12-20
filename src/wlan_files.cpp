@@ -338,7 +338,11 @@ void showDirectory() {
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);
     server.send(200, "text/html; charset=utf-8", "");
     server.sendContent_P(PageStart);
+#ifdef MOCHI_USB
+    server.sendContent("<p>Mochi &middot; Add JPEG photos to /MOCHI for the slideshow.</p>");
+#else
     server.sendContent("<p><a href=\"/wifi\">Wi-Fi settings</a></p>");
+#endif
     const int slash = folder.lastIndexOf('/');
     if (folder != "/") {
         const String parent = slash > 0 ? folder.substring(0, slash) : String("/");
@@ -618,6 +622,9 @@ void finishUpload() {
     }
     upload.temporary = "";
     upload.complete = false;
+#ifdef MOCHI_USB
+    mochiUploaded(upload.bytes);
+#endif
     logRate("uploaded", upload.bytes, upload.started);
     server.send(201, "text/plain", "");
 }
@@ -697,6 +704,31 @@ void deleteItem() {
 }
 }
 
+static void registerFileRoutes() {
+    const uint32_t tokenHigh = esp_random();
+    const uint32_t tokenLow = esp_random();
+    snprintf(actionToken, sizeof(actionToken), "%08lx%08lx",
+             static_cast<unsigned long>(tokenHigh), static_cast<unsigned long>(tokenLow));
+    server.on("/", HTTP_GET, showDirectory);
+    server.on("/download", HTTP_GET, downloadFile);
+    const char *uploadHeaders[] = {"X-MultiDrop-Token", "X-MultiDrop-Dir", "X-MultiDrop-Name"};
+    server.collectHeaders(uploadHeaders, 3);
+    server.addHandler(new FileUploadHandler());
+    server.on("/mkdir", HTTP_POST, makeDirectory);
+    server.on("/delete", HTTP_POST, deleteItem);
+}
+
+#ifdef MOCHI_USB
+void startMochiFiles(FsVolume &files, Print &log, const char *code) {
+    volume = &files;
+    serialLog = &log;
+    strlcpy(accessCode, code, sizeof(accessCode));
+    registerFileRoutes();
+    server.begin();
+}
+
+void pollMochiFiles() { server.handleClient(); }
+#else
 bool startWlanFiles(FsVolume &files, FsBlockDevice &card, Print &log, bool usbNetwork) {
     volume = &files;
     serialLog = &log;
@@ -733,17 +765,7 @@ bool startWlanFiles(FsVolume &files, FsBlockDevice &card, Print &log, bool usbNe
         strlcpy(accessCode, validAccessCode(saved) ? saved.c_str() : DefaultAccessCode,
                 sizeof(accessCode));
     }
-    const uint32_t tokenHigh = esp_random();
-    const uint32_t tokenLow = esp_random();
-    snprintf(actionToken, sizeof(actionToken), "%08lx%08lx",
-             static_cast<unsigned long>(tokenHigh), static_cast<unsigned long>(tokenLow));
-    server.on("/", HTTP_GET, showDirectory);
-    server.on("/download", HTTP_GET, downloadFile);
-    const char *uploadHeaders[] = {"X-MultiDrop-Token", "X-MultiDrop-Dir", "X-MultiDrop-Name"};
-    server.collectHeaders(uploadHeaders, 3);
-    server.addHandler(new FileUploadHandler());
-    server.on("/mkdir", HTTP_POST, makeDirectory);
-    server.on("/delete", HTTP_POST, deleteItem);
+    registerFileRoutes();
     server.on("/wifi", HTTP_GET, showWlanSettings);
 #ifndef MULTIDROP_NATIVE_AIRDROP
     server.on("/wifi", HTTP_POST, saveWlanSettings);
@@ -865,3 +887,5 @@ void pollWlanFiles() {
     }
     server.handleClient();
 }
+
+#endif
