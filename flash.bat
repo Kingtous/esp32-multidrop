@@ -10,7 +10,7 @@ rem    flash.bat COM7       build, flash on COM7
 rem ============================================================
 
 rem Alternate launchers pass their PlatformIO environment as argument 2.
-set "FLASH_ENV=esp32-s3-geek-airdrop"
+set "FLASH_ENV=msc"
 if /i "%~2"=="esp32-s3-geek" set "FLASH_ENV=esp32-s3-geek"
 if /i "%~2"=="esp32-s3-geek-wifi-only" set "FLASH_ENV=esp32-s3-geek-wifi-only"
 if /i "%~2"=="esp32-s3-geek-usb-network" set "FLASH_ENV=esp32-s3-geek-usb-network"

@@ -1,11 +1,25 @@
+# Mochi USB · 会吃文件的小猫
+
+本分支默认构建 `msc`。ESP32-S3-GEEK 将整张 microSD 作为 USB 大容量存储设备交给电脑，不启用无线、串口或本地文件系统，也不会自动格式化卡。下面原版 MultiDrop 的功能仅适用于对应的其他构建环境。
+
+1. 断电插入已备份、已格式化的 microSD。运行 `pio run -e msc` 编译，或直接运行 `flash.bat` 编译并烧录。按脚本提示按住 BOOT 插入 USB，进入下载模式后松开。
+2. 烧录后正常重新插入。READY 显示卡总容量。读卡时光点向外跑，写卡时小猫张嘴吃光点。速度按 400 ms 采样，同一窗口有写入时优先显示写速。系统后台访问也会触发动画。
+3. 复制测试文件，用 PowerShell 的 `Get-FileHash` 比较原件和副本。拔出前以电脑安全弹出提示为准。收到主机弹出指令后小猫会闭眼，部分系统不会发送该指令。
+4. 本次上电累计写入 1 MiB 解锁蝴蝶结，16 MiB 长芽，128 MiB 出现星星。系统元数据写入也计入，断电重置，不在卡上保存养成数据。
+5. CHECK SD 表示初始化失败，检查卡和接触情况后重新上电。I/O ERROR 表示发生过读写失败，先检查文件完整性。请断电换卡。
+
+MSC 固件优先请求 SD 高速模式（最高 40 MHz），初始化失败时以默认频率重试。对齐且可 DMA 的整扇区请求直接使用 TinyUSB 缓冲区，其他请求走中转缓冲区。出现运行时读写错误时请停用并检查卡，固件不会自动重试失败的写入。
+
+---
+
 # ESP32 MultiDrop
 
 针对 Waveshare ESP32-S3-GEEK（16 MB Flash）。固件通过 1 位 SD 模式访问板载 microSD，再经板上的 USB-A 接口将整张卡作为 USB 大容量存储设备交给电脑。USB 模式下文件系统由电脑挂载。无线接收模式下，固件在主机弹出后挂载卡。
 
-## 编译和烧录
+## 原版 MultiDrop 编译和烧录
 
 1. 在 VS Code 打开项目目录，选择 PlatformIO 环境 `esp32-s3-geek`，执行 Build。
-2. 若板子当前运行 USB U 盘固件，拔下板子，按住 BOOT 再插回 USB，出现 Espressif 下载串口后松开 BOOT。执行 Upload，或运行 `pio run -t upload --upload-port COMx`，用实际端口替换 `COMx`。
+2. 若板子当前运行 USB U 盘固件，拔下板子，按住 BOOT 再插回 USB，出现 Espressif 下载串口后松开 BOOT。执行 Upload，或运行 `pio run -e esp32-s3-geek -t upload --upload-port COMx`，用实际端口替换 `COMx`。
 3. 装入已格式化的 microSD 后重新上电。Windows 应显示可移动磁盘。可在新枚举出的 USB 串口上用 115200 波特率查看卡初始化结果和扇区数。复制测试文件并读回验证后，使用系统的安全弹出功能。
 
 ## HyperOS 小米互传实验
@@ -55,7 +69,7 @@ WLAN 模式由固件挂载 TF 卡。收到小米互传请求时，网页服务�
 
 ### ESP32-S3 单板接收
 
-`flash.bat` 默认烧录 **USB 网卡 + 隔空投送 + 小米互传** 的三合一固件。该版本使用 Arduino-ESP32 3.3.8 和 [ESP32Drop](https://github.com/s-iwaki-d/ESP32Drop) 的 0BSD 源码（版本 `92bdc1221924ca522f3ccbebbd9353612ce5b2d7`）。开机后 ESP32-S3 用 2.4 GHz 信道 6 建立 AWDL，iPhone/iPad 在分享菜单中选择 **MultiDrop**。后台接收任务逐段解压并写入 TF 卡临时文件，收到完整归档并同步到卡后才公布 `/AirDrop` 下的文件，并向 Apple 设备确认。接收缓冲大小固定，文件大小受发送端格式和 TF 文件系统可用空间约束。每批最多保存 256 个普通文件。
+`flash.bat "" esp32-s3-geek-airdrop` 烧录 **USB 网卡 + 隔空投送 + 小米互传** 的三合一固件。该版本使用 Arduino-ESP32 3.3.8 和 [ESP32Drop](https://github.com/s-iwaki-d/ESP32Drop) 的 0BSD 源码（版本 `92bdc1221924ca522f3ccbebbd9353612ce5b2d7`）。开机后 ESP32-S3 用 2.4 GHz 信道 6 建立 AWDL，iPhone/iPad 在分享菜单中选择 **MultiDrop**。后台接收任务逐段解压并写入 TF 卡临时文件，收到完整归档并同步到卡后才公布 `/AirDrop` 下的文件，并向 Apple 设备确认。接收缓冲大小固定，文件大小受发送端格式和 TF 文件系统可用空间约束。每批最多保存 256 个普通文件。
 
 开机默认监听隔空投送。固件运行时**短按 BOOT**切换 AirDrop 或 MiShare，屏幕显示当前模式。每种模式会持续监听，直到再次短按。正在传输时，切换请求会等这一笔处理完。按住 BOOT 上电仍会进入下载模式。
 
