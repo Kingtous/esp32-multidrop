@@ -31,7 +31,7 @@ std::mutex owner;
 USBMSC disk;
 Adafruit_ST7789 lcd(&SPI, 10, 8, 9);
 GFXcanvas16 frame(240, 135);
-std::atomic<uint32_t> reads{0}, writes{0};
+std::atomic<uint32_t> reads{0}, writes{0}, lastIO{0};
 std::atomic<bool> ejected{false}, ioError{false};
 const char *fault = nullptr;
 
@@ -68,6 +68,7 @@ int32_t io(uint32_t lba, uint32_t offset, uint8_t *data, uint32_t size, bool wri
     std::lock_guard<std::mutex> lock(owner);
     seenHost = true;
     if (ejected.load()) return -1;
+    lastIO.store(millis(),std::memory_order_relaxed);
     uint32_t begin = micros();
     bool hit = drain() && !write && !offset && size == chunk && lba == target;
     // TinyUSB usually hands us an aligned 4 KiB DMA-capable buffer.
@@ -558,27 +559,37 @@ void loop() {
     checkpoint(false);
     static uint32_t simulatedStart;
     static bool simulated;
+    // Avoid CDC bulk replies during MSC traffic. Coalesce diagnostic queries
+    // while leaving the physical button and UI independent of the serial port.
+    static int query;
+    if (!console) query=0;
     if (console.available()) {
         int c=console.read();
         if (c=='[') { simulated=true; simulatedStart=now; }
         if (c==']') simulated=false;
+        if (c=='p' || c=='?' || c=='i') query=c;
+        if (c=='t' && hotspot && !testing.exchange(true)) {
+            if (xTaskCreate(probeServer,"http-test",6144,nullptr,1,nullptr)!=pdPASS) testing=false;
+        }
+        if (c=='a' && localMode && !fault && !hotspot) startHotspot();
+    }
+    uint32_t lastTransfer = lastIO.load(std::memory_order_relaxed);
+    if (query && (localMode || int32_t(now-lastTransfer) >= 750)) {
+        int c=query;
+        query=0;
         if (c=='p') console.printf("page=%d joy=%d combo=%u best=%u rx=%u tx=%u hit=%u rUs=%u wUs=%u\n",
             int(play.page),play.happy,play.streak,play.best,rx[55],tx[55],hitPercent,readUs,writeUs);
         if (c=='?') console.printf("fed=%llu saved=%llu local=%d slides=%lu ap=%d heap=%u err=%s\n",
             fedBytes,savedBytes,localMode,(unsigned long)slides,hotspot,ESP.getFreeHeap(),fault?fault:ioError?"io":"none");
         if (c=='i') {
             std::unique_lock<std::mutex> lock(owner, std::try_to_lock);
-            if (!lock.owns_lock()) return;
+            if (!lock.owns_lock()) { query=c; return; }
             uint32_t r=calls, h=hits, rt=readTime, w=writeCalls, wt=writeTime, peak=slowest;
             calls=hits=readTime=writeCalls=writeTime=slowest=0;
             lock.unlock();
             console.printf("reads=%u hits=%u avgReadUs=%u writes=%u avgWriteUs=%u maxUs=%u\n",
                            r,h,r?rt/r:0,w,w?wt/w:0,peak);
         }
-        if (c=='t' && hotspot && !testing.exchange(true)) {
-            if (xTaskCreate(probeServer,"http-test",6144,nullptr,1,nullptr)!=pdPASS) testing=false;
-        }
-        if (c=='a' && localMode && !fault && !hotspot) startHotspot();
     }
     if (localMode && !fault) {
         localLoop(now);

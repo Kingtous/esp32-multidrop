@@ -45,8 +45,12 @@ def test(block, count, shuffle=False):
                         buf[:] = data[i]
                     if not op(handle, address, block, c.byref(actual), None):
                         raise c.WinError(c.get_last_error())
-                    if actual.value != block or (op == kernel.ReadFile and buf[:] != data[i]):
-                        raise IOError(f"Failed at block {i}")
+                    if actual.value != block:
+                        raise IOError(f"{op.__name__} block {i}: {actual.value}/{block} bytes")
+                    if op == kernel.ReadFile and buf[:] != data[i]:
+                        bad = buf[:]
+                        mismatch = next(j for j, (a, b) in enumerate(zip(bad, data[i])) if a != b)
+                        raise IOError(f"Readback mismatch at block {i}, byte {mismatch}")
                 if op == kernel.WriteFile and not kernel.FlushFileBuffers(handle):
                     raise c.WinError(c.get_last_error())
                 elapsed = time.perf_counter() - start
